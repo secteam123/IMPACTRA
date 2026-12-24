@@ -1,0 +1,6 @@
+{
+  "name": "Impactra",
+  "description": "Igniting Potential, Transforming Lives - Empowerment, Mentorship, and Community Impact Platform",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,264 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Red Hat Display", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-bright: var(--primary-bright);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-gold: var(--gold);
+  --color-gold-soft: var(--gold-soft);
+  --color-gold-foreground: var(--gold-foreground);
+  --color-navy: var(--navy);
+  --color-navy-bright: var(--navy-bright);
+  --color-navy-foreground: var(--navy-foreground);
+  --color-success: var(--success);
+  --color-ink: var(--ink);
+  --color-footer-foreground: var(--footer-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-flame: var(--flame);
+  --color-sun: var(--sun);
+  --color-leaf: var(--leaf);
+}
+
+:root {
+  --radius: 0.875rem;
+  --background: #fff7e0;
+  --foreground: #0b3a66;
+  --card: #fff;
+  --card-foreground: #0b3a66;
+  --popover: #fff;
+  --popover-foreground: #0b3a66;
+  --primary: #05467c;
+  --primary-bright: #0a5ca0;
+  --primary-foreground: #fff;
+  --secondary: #fdeebf;
+  --secondary-foreground: #05467c;
+  --muted: #fbefcb;
+  --muted-foreground: #4f6781;
+  --accent: #fde8af;
+  --accent-foreground: #05467c;
+  --gold: #12923a;
+  --gold-soft: #dff5e3;
+  --gold-foreground: #fff;
+  --navy: #05467c;
+  --navy-bright: #1d6fc0;
+  --navy-foreground: #fff;
+  --success: #12923a;
+  --ink: #062c4f;
+  --footer-foreground: #dce8f5;
+  --auth-surface: #fff7e0;
+  --destructive: #e2371a;
+  --destructive-foreground: #fff;
+  --border: #ead9a2;
+  --input: #d6c486;
+  --ring: #12923a;
+  --flame: #f4431c;
+  --sun: #f6ae1b;
+  --leaf: #1ea83f;
+  --gradient-gold: linear-gradient(180deg, #25b34d, #12923a);
+  --gradient-royal: linear-gradient(135deg, #05467c, #0a5ca0);
+  --gradient-silver: linear-gradient(180deg, #05467c, #05467c);
+  --gradient-card: linear-gradient(180deg, #fff, #fff);
+  --gradient-soft: linear-gradient(180deg, #fff7e0, #fdeebf);
+  --shadow-soft: 0 14px 34px -22px #05467c73;
+  --shadow-brand: 0 4px 0 0 #032e53;
+  --shadow-gold: 0 4px 0 0 #0b6a28;
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, .font-display {
+  font-family: "Red Hat Display", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+.eyebrow {
+  border: 2px solid var(--flame);
+  color: var(--flame);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  box-shadow: 3px 3px 0 0 var(--flame);
+  background: #fff;
+  border-radius: 0.6rem;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.8rem;
+  font-size: 0.7rem;
+  font-weight: 800;
+  display: inline-flex;
+}
+
+.glass {
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft);
+  background: #fff;
+}
+
+.sticker {
+  border: 2px solid var(--primary);
+  box-shadow: 5px 5px 0 0 var(--primary);
+}
+
+.shadow-brand {
+  box-shadow: var(--shadow-brand);
+}
+
+.shadow-gold {
+  box-shadow: var(--shadow-gold);
+}
+
+.shadow-soft {
+  box-shadow: var(--shadow-soft);
+}
+
+.gold-sheen {
+  background: var(--gradient-gold);
+}
+
+.royal-surface {
+  background: var(--gradient-royal);
+  --primary: #fff;
+  --muted-foreground: #c9dbee;
+  --gold: #f6ae1b;
+  --border: #ffffff40;
+  color: #fff;
+}
+
+.royal-surface .glass,
+.royal-surface .gold-sheen {
+  --primary: #05467c;
+}
+
+.marquee-wrap {
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, #0000, #000 12% 88%, #0000);
+  mask-image: linear-gradient(90deg, #0000, #000 12% 88%, #0000);
+}
+
+.marquee {
+  gap: 1rem;
+  width: max-content;
+  display: flex;
+  animation: 48s linear infinite marquee;
+}
+
+.marquee-wrap:hover .marquee {
+  animation-play-state: paused;
+}
+
+@keyframes marquee {
+  to {
+    transform: translate(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marquee {
+    animation: none;
+  }
+  .action-loader-ring {
+    animation: none !important;
+  }
+}
+
+.action-loader {
+  z-index: 200;
+  background: color-mix(in oklab, var(--ink, #050a24) 50%, transparent);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  place-items: center;
+  display: grid;
+  position: fixed;
+  inset: 0;
+  touch-action: none;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.action-loader.is-on {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  animation: 0.18s ease-out both action-loader-in;
+}
+
+.action-loader-badge {
+  background: #fff;
+  border-radius: 9999px;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  display: grid;
+  position: relative;
+  box-shadow: 0 8px 22px #05467c59;
+}
+
+.action-loader-ring {
+  width: calc(100% + 12px);
+  height: calc(100% + 12px);
+  animation: 0.9s linear infinite action-loader-spin;
+  position: absolute;
+  inset: -6px;
+}
+
+.action-loader-ring circle {
+  fill: none;
+  stroke-width: 5px;
+}
+
+.action-loader-track {
+  stroke: #05467c1f;
+}
+
+.action-loader-arc {
+  stroke: var(--gold);
+  stroke-linecap: round;
+  stroke-dasharray: 78 205;
+}
+
+.action-loader-logo {
+  object-fit: contain;
+  width: 28px;
+  height: 28px;
+}
+
+@keyframes action-loader-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes action-loader-in {
+  0% {
+    opacity: 0;
+  }
+}
