@@ -602,15 +602,35 @@ export function AuthPages({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: email.trim(), password }),
       });
-      const data = (await res.json()) as {
+
+      const rawText = await res.text();
+      let data: {
+        ok?: boolean;
         role?: 'admin' | 'member';
         token?: string;
         member?: MemberProfile;
         message?: string;
-      };
+      } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          setError(
+            res.status === 404
+              ? 'Login endpoint not found (/api/auth/login). Check Vercel deployment and vercel.json rewrites.'
+              : `Login server error (HTTP ${res.status}). Check Vercel Function Logs and environment variables.`,
+          );
+          return;
+        }
+      }
 
       if (!res.ok || !data.token) {
-        setError(data.message || 'Incorrect username, email, or password.');
+        setError(
+          data.message ||
+            (res.status >= 500
+              ? `Server error (HTTP ${res.status}) while logging in. Check Vercel environment variables.`
+              : 'Incorrect username, email, phone, or password.'),
+        );
         return;
       }
 
@@ -627,7 +647,7 @@ export function AuthPages({
 
       onAuthenticated(data.token, data.member);
     } catch {
-      setError('Unable to log in right now. Please try again.');
+      setError('Network error reaching /api/auth/login. Check your connection and try again.');
     } finally {
       setSubmitting(false);
       onSetBusy(false);

@@ -11,7 +11,9 @@ type AppView = 'home' | 'signup' | 'login' | 'dashboard' | 'admin';
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.toLowerCase();
   const hash = window.location.hash.toLowerCase();
-  if (hash === ROUTES.sections.adminHash || path === ROUTES.admin) return 'admin';
+  if (hash === ROUTES.sections.adminHash || path === ROUTES.admin || path === ROUTES.adminLogin) {
+    return 'admin';
+  }
   if (path === ROUTES.signup) return 'signup';
   if (path === ROUTES.login) return 'login';
   if (path === ROUTES.dashboard) return 'dashboard';

@@ -2006,79 +2006,117 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
 
 // Dedicated admin login alias (in addition to unified /api/auth/login)
 app.post('/api/admin/login', (req: Request, res: Response) => {
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const identifier = String(body.identifier ?? body.email ?? body.username ?? body.phone ?? '').trim();
-  const password = typeof body.password === 'string' ? body.password : '';
-  const verified = verifyAdminLogin(identifier, password);
-  if (!verified.ok) {
-    if (verified.reason === 'suspended') {
-      res.status(403).json({ error: 'ACCOUNT_SUSPENDED', message: 'This admin account is suspended.' });
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const identifier = String(body.identifier ?? body.email ?? body.username ?? body.phone ?? '').trim();
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!identifier || !password) {
+      res.status(400).json({
+        ok: false,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Enter your admin username, email, or phone and password.',
+      });
       return;
     }
-    res.status(401).json({
-      error: 'INVALID_CREDENTIALS',
-      message: 'Incorrect admin username, email, phone, or password.',
+    const verified = verifyAdminLogin(identifier, password);
+    if (!verified.ok) {
+      if (verified.reason === 'suspended') {
+        res.status(403).json({
+          ok: false,
+          error: 'ACCOUNT_SUSPENDED',
+          message: 'This admin account is suspended.',
+        });
+        return;
+      }
+      res.status(401).json({
+        ok: false,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect admin username, email, phone, or password.',
+      });
+      return;
+    }
+    const token = createAdminSession(verified.admin);
+    res.json({ ok: true, role: 'admin', token, admin: verified.admin });
+  } catch (err) {
+    console.error('[/api/admin/login] Unexpected error:', err instanceof Error ? err.message : String(err));
+    res.status(500).json({
+      ok: false,
+      error: 'SERVER_ERROR',
+      message: 'A server error occurred while logging in. Please check server logs.',
     });
-    return;
   }
-  const token = createAdminSession(verified.admin);
-  res.json({ ok: true, role: 'admin', token, admin: verified.admin });
 });
 
 // Unified login route (supports member email/username + super_admin/sub_admin username/email/phone)
 app.post('/api/auth/login', (req: Request, res: Response) => {
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const identifierRaw =
-    typeof body.identifier === 'string'
-      ? body.identifier
-      : typeof body.email === 'string'
-        ? body.email
-        : typeof body.username === 'string'
-          ? body.username
-          : typeof body.phone === 'string'
-            ? body.phone
-            : '';
-  const identifier = identifierRaw.trim().toLowerCase();
-  const password = typeof body.password === 'string' ? body.password : '';
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const identifierRaw =
+      typeof body.identifier === 'string'
+        ? body.identifier
+        : typeof body.email === 'string'
+          ? body.email
+          : typeof body.username === 'string'
+            ? body.username
+            : typeof body.phone === 'string'
+              ? body.phone
+              : '';
+    const identifier = identifierRaw.trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
 
-  if (!identifier || !password) {
-    res.status(400).json({
-      error: 'INVALID_CREDENTIALS',
-      message: 'Enter your username, email, or phone and password.',
+    if (!identifier || !password) {
+      res.status(400).json({
+        ok: false,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Enter your username, email, or phone and password.',
+      });
+      return;
+    }
+
+    const adminCheck = verifyAdminLogin(identifierRaw, password);
+    if (adminCheck.ok) {
+      const adminToken = createAdminSession(adminCheck.admin);
+      res.json({ ok: true, role: 'admin', token: adminToken, admin: adminCheck.admin });
+      return;
+    }
+    if (adminCheck.reason === 'suspended') {
+      res.status(403).json({
+        ok: false,
+        error: 'ACCOUNT_SUSPENDED',
+        message: 'This admin account has been suspended. Contact the Super Admin.',
+      });
+      return;
+    }
+
+    const memberId = memberIdByEmail.get(identifier) || memberIdByUsername.get(identifier);
+    const member = memberId ? membersById.get(memberId) : undefined;
+    if (!member || !verifyPassword(password, member.passwordSalt, member.passwordHash)) {
+      res.status(401).json({
+        ok: false,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username, email, phone, or password.',
+      });
+      return;
+    }
+    if (member.isActive === false) {
+      res.status(403).json({
+        ok: false,
+        error: 'ACCOUNT_SUSPENDED',
+        message: 'Your account has been suspended. Please contact support.',
+      });
+      return;
+    }
+
+    const token = createSessionToken(member.id);
+    res.json({ ok: true, role: 'member', token, member: sanitizeMember(member) });
+  } catch (err) {
+    console.error('[/api/auth/login] Unexpected error:', err instanceof Error ? err.message : String(err));
+    res.status(500).json({
+      ok: false,
+      error: 'SERVER_ERROR',
+      message: 'A server error occurred while logging in. Please check server logs.',
     });
-    return;
   }
-
-  const adminCheck = verifyAdminLogin(identifierRaw, password);
-  if (adminCheck.ok) {
-    const adminToken = createAdminSession(adminCheck.admin);
-    res.json({ role: 'admin', token: adminToken, admin: adminCheck.admin });
-    return;
-  }
-  if (adminCheck.reason === 'suspended') {
-    res.status(403).json({
-      error: 'ACCOUNT_SUSPENDED',
-      message: 'This admin account has been suspended. Contact the Super Admin.',
-    });
-    return;
-  }
-
-  const memberId = memberIdByEmail.get(identifier) || memberIdByUsername.get(identifier);
-  const member = memberId ? membersById.get(memberId) : undefined;
-  if (!member || !verifyPassword(password, member.passwordSalt, member.passwordHash)) {
-    res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect username, email, phone, or password.' });
-    return;
-  }
-  if (member.isActive === false) {
-    res.status(403).json({
-      error: 'ACCOUNT_SUSPENDED',
-      message: 'Your account has been suspended. Please contact support.',
-    });
-    return;
-  }
-
-  const token = createSessionToken(member.id);
-  res.json({ role: 'member', token, member: sanitizeMember(member) });
 });
 
 app.get('/api/me', (req: Request, res: Response) => {

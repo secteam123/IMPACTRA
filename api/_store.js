@@ -145,6 +145,7 @@ export function requireJwtSecret() {
 export function jwtConfigErrorResponse(err) {
   return jsonResponse(
     {
+      ok: false,
       error: 'JWT_SECRET_MISSING_OR_WEAK',
       message: err?.message || 'Server misconfigured: JWT_SECRET is missing or shorter than 32 characters.',
     },

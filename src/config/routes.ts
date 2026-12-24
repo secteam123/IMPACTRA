@@ -4,6 +4,7 @@ export const ROUTES = {
   login: '/login',
   dashboard: '/dashboard',
   admin: '/admin',
+  adminLogin: '/admin/login',
   sections: {
     top: '#top',
     earn: '#earn',

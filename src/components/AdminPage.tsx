@@ -274,16 +274,31 @@ export function AdminPage({
       headers: buildAdminHeaders(adminToken),
     })
       .then(async (res) => {
-        const data = (await res.json()) as {
+        const rawText = await res.text();
+        let data: {
           configured?: boolean;
           envOverride?: boolean;
           authenticated?: boolean;
           admin?: AdminProfile | null;
           message?: string;
-        };
+        } = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            if (!cancelled) {
+              setStatusError(
+                `Unable to read server status (HTTP ${res.status}). Check Vercel Function Logs and environment variables.`,
+              );
+            }
+            return;
+          }
+        }
         if (cancelled) return;
         if (res.status === 500) {
-          setStatusError(data.message || 'Server misconfigured: JWT_SECRET is missing or shorter than 32 characters.');
+          setStatusError(
+            data.message || 'Server misconfigured: JWT_SECRET is missing or shorter than 32 characters.',
+          );
         }
         const isCfg = Boolean(data.configured);
         setConfigured(isCfg);
@@ -297,7 +312,9 @@ export function AdminPage({
           if (isCfg && res.status !== 500) onRedirectLogin();
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) setStatusError('Network error checking admin status.');
+      })
       .finally(() => {
         if (!cancelled) setLoadingStatus(false);
       });
