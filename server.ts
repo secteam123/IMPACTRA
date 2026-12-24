@@ -129,8 +129,98 @@ interface MemberRecord {
   mealPosts: MealPost[];
   withdrawals: WithdrawalRecord[];
   activity: WalletActivity[];
+  isActive?: boolean;
+  tokenVersion?: number;
+  passwordResetAt?: string | null;
   createdAt: string;
   activatedAt: string | null;
+}
+
+type AdminPermission =
+  | 'password_reset'
+  | 'receipts'
+  | 'tasks'
+  | 'users_view'
+  | 'users_manage'
+  | 'withdrawals'
+  | 'settings';
+
+type AdminRole = 'super_admin' | 'sub_admin';
+type WhatsAppAccessMode = 'paid_only' | 'receipt_submitted' | 'all_users';
+
+const ADMIN_PERMISSIONS: AdminPermission[] = [
+  'password_reset',
+  'receipts',
+  'tasks',
+  'users_view',
+  'users_manage',
+  'withdrawals',
+  'settings',
+];
+
+const WHATSAPP_ACCESS_MODES = new Set<WhatsAppAccessMode>([
+  'paid_only',
+  'receipt_submitted',
+  'all_users',
+]);
+
+interface AdminRecord {
+  id: string;
+  username: string;
+  label: string;
+  email: string | null;
+  phone: string | null;
+  passwordSalt: string;
+  passwordHash: string;
+  role: 'sub_admin';
+  permissions: AdminPermission[];
+  isActive: boolean;
+  tokenVersion: number;
+  lastLoginAt: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AdminSessionMeta {
+  adminId: string;
+  role: AdminRole;
+  username: string;
+  tokenVersion: number;
+  createdAt: number;
+}
+
+interface MemberSessionMeta {
+  memberId: string;
+  tokenVersion: number;
+}
+
+interface AuditLogEntry {
+  id: string;
+  action: string;
+  actor: string;
+  actorId: string | null;
+  actorIdentifier: string;
+  actorRole: string;
+  targetType: string | null;
+  targetId: string | null;
+  targetLabel: string | null;
+  amountNaira: number | null;
+  reference: string | null;
+  details: string;
+  createdAt: string;
+}
+
+interface AuthenticatedAdmin {
+  id: string;
+  username: string;
+  label: string;
+  email: string | null;
+  phone: string | null;
+  role: AdminRole;
+  permissions: AdminPermission[];
+  isActive: boolean;
+  tokenVersion: number;
 }
 
 interface PendingPayment {
@@ -163,6 +253,7 @@ interface AdminConfigData {
   adminPasswordSalt?: string;
   adminPasswordHash?: string;
   whatsappGroupUrl?: string | null;
+  whatsappAccessMode?: WhatsAppAccessMode;
   minWithdrawalNaira?: number;
   customJobs?: CustomJobSpec[];
   customPlans?: Array<PlanSpec & { isDefault?: boolean }>;
@@ -195,8 +286,12 @@ const receiptsById = new Map<string, ReceiptRecord>();
 const withdrawalsById = new Map<string, WithdrawalRecord>();
 const withdrawalsByRef = new Map<string, WithdrawalRecord>();
 const withdrawalsByTransferCode = new Map<string, WithdrawalRecord>();
+const adminsById = new Map<string, AdminRecord>();
+const auditLogs: AuditLogEntry[] = [];
 const sessionsByToken = new Map<string, string>();
+const sessionMetaByToken = new Map<string, MemberSessionMeta>();
 const adminSessionsByToken = new Map<string, number>();
+const adminSessionMetaByToken = new Map<string, AdminSessionMeta>();
 const sseClients = new Set<Response>();
 
 const DATA_DIR = path.resolve(__dirname, '.data');
@@ -215,7 +310,11 @@ interface PersistedStore {
   receipts: ReceiptRecord[];
   withdrawals: WithdrawalRecord[];
   sessions: Array<[string, string]>;
+  sessionMeta?: Array<[string, MemberSessionMeta]>;
   adminSessions: Array<[string, number]>;
+  adminSessionMeta?: Array<[string, AdminSessionMeta]>;
+  admins?: AdminRecord[];
+  auditLogs?: AuditLogEntry[];
 }
 
 function saveStore(): void {
@@ -229,7 +328,11 @@ function saveStore(): void {
       receipts: Array.from(receiptsById.values()),
       withdrawals: Array.from(withdrawalsById.values()),
       sessions: Array.from(sessionsByToken.entries()),
+      sessionMeta: Array.from(sessionMetaByToken.entries()),
       adminSessions: Array.from(adminSessionsByToken.entries()),
+      adminSessionMeta: Array.from(adminSessionMetaByToken.entries()),
+      admins: Array.from(adminsById.values()),
+      auditLogs: auditLogs.slice(0, 500),
     };
     const tmpFile = `${STORE_FILE}.${process.pid}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
@@ -292,6 +395,28 @@ function loadStore(): void {
           adminSessionsByToken.set(entry[0], entry[1]);
         }
       }
+    }
+    if (Array.isArray(raw.sessionMeta)) {
+      for (const entry of raw.sessionMeta) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1]?.memberId) {
+          sessionMetaByToken.set(entry[0], entry[1]);
+        }
+      }
+    }
+    if (Array.isArray(raw.adminSessionMeta)) {
+      for (const entry of raw.adminSessionMeta) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1]?.adminId) {
+          adminSessionMetaByToken.set(entry[0], entry[1]);
+        }
+      }
+    }
+    if (Array.isArray(raw.admins)) {
+      for (const a of raw.admins) {
+        if (a && typeof a.id === 'string') adminsById.set(a.id, a);
+      }
+    }
+    if (Array.isArray(raw.auditLogs)) {
+      auditLogs.splice(0, auditLogs.length, ...raw.auditLogs.slice(0, 500));
     }
   } catch (err) {
     console.error('Failed to load persisted store:', err);
@@ -372,16 +497,124 @@ const ALLOWED_RECEIPT_TYPES: Record<string, { ext: string; matchesMagic: (buf: B
   },
 };
 
-const WHATSAPP_HOSTS = new Set([
-  'chat.whatsapp.com',
-  'wa.me',
-  'api.whatsapp.com',
-  'whatsapp.com',
-  'www.whatsapp.com',
-]);
+const WHATSAPP_ALLOWED_PREFIXES = ['https://chat.whatsapp.com/', 'https://wa.me/'];
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const REF_RE = /^[A-Za-z0-9_-]{8,80}$/;
+
+function normalizePhone(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (!digits) return '';
+  return hasPlus ? `+${digits}` : digits;
+}
+
+function sanitizePermissions(raw: unknown): AdminPermission[] {
+  if (!Array.isArray(raw)) return [];
+  const allowed = new Set<string>(ADMIN_PERMISSIONS);
+  const out: AdminPermission[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && allowed.has(item) && !out.includes(item as AdminPermission)) {
+      out.push(item as AdminPermission);
+    }
+  }
+  return out;
+}
+
+function generateRandomAdminUsername(): string {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const existing = new Set<string>();
+  const envEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const envUser = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
+  if (envEmail) existing.add(envEmail);
+  if (envUser) existing.add(envUser);
+  for (const a of adminsById.values()) {
+    if (a.username) existing.add(a.username.toLowerCase());
+  }
+  for (const m of membersById.values()) {
+    if (m.username) existing.add(m.username.toLowerCase());
+  }
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const bytes = crypto.randomBytes(8);
+    let suffix = '';
+    for (let i = 0; i < 8; i += 1) {
+      suffix += alphabet[bytes[i] % alphabet.length];
+    }
+    const candidate = `adm_${suffix}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `adm_${crypto.randomBytes(5).toString('hex')}`;
+}
+
+function generateRandomStrongPassword(length = 14): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghjkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*-_+=?';
+  const all = upper + lower + digits + symbols;
+  const pick = (chars: string) => chars[crypto.randomInt(0, chars.length)];
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < Math.max(12, length)) {
+    chars.push(pick(all));
+  }
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+function sanitizeAdminRecord(a: AdminRecord) {
+  return {
+    id: a.id,
+    username: a.username,
+    label: a.label || '',
+    email: a.email || null,
+    phone: a.phone || null,
+    role: 'sub_admin' as const,
+    permissions: sanitizePermissions(a.permissions),
+    isActive: a.isActive !== false,
+    lastLoginAt: a.lastLoginAt || null,
+    createdBy: a.createdBy || 'super_admin',
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  };
+}
+
+function appendAuditLog(entry: {
+  actorAdmin?: AuthenticatedAdmin | null;
+  actor?: string;
+  action: string;
+  targetType?: string | null;
+  targetId?: string | null;
+  targetLabel?: string | null;
+  amountNaira?: number | null;
+  reference?: string | null;
+  details?: string;
+}): void {
+  const actorAdmin = entry.actorAdmin || null;
+  const log: AuditLogEntry = {
+    id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+    action: entry.action,
+    actor: actorAdmin ? actorAdmin.username : entry.actor || 'system',
+    actorId: actorAdmin ? actorAdmin.id : null,
+    actorIdentifier: actorAdmin ? actorAdmin.username : entry.actor || 'system',
+    actorRole: actorAdmin ? actorAdmin.role : 'system',
+    targetType: entry.targetType || null,
+    targetId: entry.targetId || null,
+    targetLabel: entry.targetLabel || null,
+    amountNaira: entry.amountNaira ?? null,
+    reference: entry.reference || null,
+    details: entry.details || '',
+    createdAt: new Date().toISOString(),
+  };
+  auditLogs.unshift(log);
+  if (auditLogs.length > 500) auditLogs.length = 500;
+}
 
 function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
   const actualSalt = salt ?? crypto.randomBytes(16).toString('hex');
@@ -400,7 +633,12 @@ function verifyPassword(password: string, salt: string, storedHash: string): boo
 
 function createSessionToken(memberId: string): string {
   const token = crypto.randomBytes(32).toString('hex');
+  const member = membersById.get(memberId);
   sessionsByToken.set(token, memberId);
+  sessionMetaByToken.set(token, {
+    memberId,
+    tokenVersion: Number(member?.tokenVersion || 1),
+  });
   saveStore();
   return token;
 }
@@ -416,6 +654,11 @@ function getAuthenticatedMember(req: Request): { member: MemberRecord; token: st
   if (!memberId) return null;
   const member = membersById.get(memberId);
   if (!member) return null;
+  if (member.isActive === false) return null;
+  const meta = sessionMetaByToken.get(token);
+  if (meta && Number(meta.tokenVersion || 1) !== Number(member.tokenVersion || 1)) {
+    return null;
+  }
   return { member, token };
 }
 
@@ -509,6 +752,8 @@ function sanitizeMember(member: MemberRecord) {
     plan: member.plan,
     planName: spec.name,
     status: member.status,
+    paymentStatus: member.status === 'active' ? 'paid' : 'unpaid',
+    paystackReference: member.paystackReference,
     walletBalance: member.walletBalance,
     totalEarned,
     foodStreak: member.foodStreak,
@@ -520,6 +765,9 @@ function sanitizeMember(member: MemberRecord) {
     withdrawals: member.withdrawals,
     activity: member.activity,
     depositComments,
+    isActive: member.isActive !== false,
+    passwordResetAt: member.passwordResetAt ?? null,
+    whatsappGroup: getWhatsAppAccessForMember(member),
     activatedAt: member.activatedAt,
     planDetails: spec,
   };
@@ -587,14 +835,25 @@ function getPaystackSecretKey(): string {
 function normalizeWhatsAppUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (!WHATSAPP_ALLOWED_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return null;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return null;
-    if (!WHATSAPP_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'chat.whatsapp.com' && host !== 'wa.me') return null;
+    if (!parsed.pathname || parsed.pathname === '/') return null;
     return parsed.toString();
   } catch {
     return null;
   }
+}
+
+function getWhatsAppAccessMode(): WhatsAppAccessMode {
+  const mode = adminConfig.whatsappAccessMode;
+  return mode && WHATSAPP_ACCESS_MODES.has(mode) ? mode : 'paid_only';
 }
 
 function getEffectiveWhatsAppGroup(): { url: string | null; source: 'admin' | 'env' | 'none' } {
@@ -609,12 +868,68 @@ function getSafeWhatsAppGroupUrl(): string | null {
   return getEffectiveWhatsAppGroup().url;
 }
 
+function getWhatsAppAccessForMember(member: MemberRecord | null) {
+  const effective = getEffectiveWhatsAppGroup();
+  const mode = getWhatsAppAccessMode();
+  if (!effective.url) {
+    return {
+      configured: false,
+      unlocked: false,
+      accessMode: mode,
+      url: null,
+      reason: 'WhatsApp group link is coming soon.',
+    };
+  }
+  if (!member) {
+    return {
+      configured: true,
+      unlocked: false,
+      accessMode: mode,
+      url: null,
+      reason: 'Log in to access the Impactra WhatsApp community.',
+    };
+  }
+  if (mode === 'all_users') {
+    return { configured: true, unlocked: true, accessMode: mode, url: effective.url, reason: null };
+  }
+  const hasReceipt = Array.from(receiptsById.values()).some((r) => r.memberId === member.id);
+  const isPaid = member.status === 'active';
+  if (mode === 'receipt_submitted') {
+    if (isPaid || hasReceipt) {
+      return { configured: true, unlocked: true, accessMode: mode, url: effective.url, reason: null };
+    }
+    return {
+      configured: true,
+      unlocked: false,
+      accessMode: mode,
+      url: null,
+      reason: 'Upload your payment receipt to unlock the WhatsApp group invite link.',
+    };
+  }
+  if (isPaid) {
+    return { configured: true, unlocked: true, accessMode: mode, url: effective.url, reason: null };
+  }
+  return {
+    configured: true,
+    unlocked: false,
+    accessMode: mode,
+    url: null,
+    reason: 'Your WhatsApp group link will unlock once your payment is confirmed and approved by admin.',
+  };
+}
+
 function getEnvAdminUsername(): string {
-  return (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
+  return (
+    (process.env.ADMIN_EMAIL || '').trim().toLowerCase() ||
+    (process.env.ADMIN_USERNAME || '').trim().toLowerCase()
+  );
 }
 
 function getEnvAdminPasscode(): string {
-  return (process.env.ADMIN_PASSCODE || '').trim();
+  return (
+    (process.env.ADMIN_PASSWORD || '').trim() ||
+    (process.env.ADMIN_PASSCODE || '').trim()
+  );
 }
 
 function isAdminConfigured(): boolean {
@@ -631,24 +946,83 @@ function timingSafeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(aDigest, bDigest);
 }
 
-function verifyAdminCredentials(identifier: string, password: string): boolean {
-  const normUser = identifier.trim().toLowerCase();
-  if (!normUser || !password) return false;
+function getSuperAdminProfile(): AuthenticatedAdmin {
+  return {
+    id: 'super_admin',
+    username: getEnvAdminUsername() || adminConfig.adminUsername || 'super_admin',
+    label: 'Super Admin',
+    email: (process.env.ADMIN_EMAIL || '').trim().toLowerCase() || null,
+    phone: null,
+    role: 'super_admin',
+    permissions: [...ADMIN_PERMISSIONS],
+    isActive: true,
+    tokenVersion: 1,
+  };
+}
 
-  const envUser = getEnvAdminUsername();
+function verifyAdminLogin(
+  identifier: string,
+  password: string,
+): { ok: true; admin: AuthenticatedAdmin } | { ok: false; reason: 'suspended' | 'invalid' } {
+  const raw = identifier.trim();
+  const normUser = raw.toLowerCase();
+  const normDigits = raw.replace(/\D/g, '');
+  if (!normUser || !password) return { ok: false, reason: 'invalid' };
+
+  const envEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const envUser = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
   const envPass = getEnvAdminPasscode();
-  if (envUser && envPass) {
-    const userOk = timingSafeEqualString(normUser, envUser);
+  if ((envEmail || envUser) && envPass) {
+    const emailOk = Boolean(envEmail && timingSafeEqualString(normUser, envEmail));
+    const userOk = Boolean(envUser && timingSafeEqualString(normUser, envUser));
     const passOk = timingSafeEqualString(password, envPass);
-    return userOk && passOk;
-  }
-
-  if (adminConfig.adminUsername && adminConfig.adminPasswordSalt && adminConfig.adminPasswordHash) {
+    if ((emailOk || userOk) && passOk) {
+      return { ok: true, admin: getSuperAdminProfile() };
+    }
+  } else if (adminConfig.adminUsername && adminConfig.adminPasswordSalt && adminConfig.adminPasswordHash) {
     const userOk = timingSafeEqualString(normUser, adminConfig.adminUsername.toLowerCase());
     const passOk = verifyPassword(password, adminConfig.adminPasswordSalt, adminConfig.adminPasswordHash);
-    return userOk && passOk;
+    if (userOk && passOk) {
+      return { ok: true, admin: getSuperAdminProfile() };
+    }
   }
-  return false;
+
+  let matched: AdminRecord | null = null;
+  for (const a of adminsById.values()) {
+    const byUsername = Boolean(a.username && a.username.toLowerCase() === normUser);
+    const byEmail = Boolean(a.email && a.email.toLowerCase() === normUser);
+    const byPhone = Boolean(
+      a.phone && normDigits.length >= 7 && a.phone.replace(/\D/g, '') === normDigits,
+    );
+    if (byUsername || byEmail || byPhone) {
+      matched = a;
+      break;
+    }
+  }
+  if (!matched) return { ok: false, reason: 'invalid' };
+  if (!verifyPassword(password, matched.passwordSalt, matched.passwordHash)) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (matched.isActive === false) return { ok: false, reason: 'suspended' };
+
+  matched.lastLoginAt = new Date().toISOString();
+  matched.updatedAt = matched.lastLoginAt;
+  saveStore();
+
+  return {
+    ok: true,
+    admin: {
+      id: matched.id,
+      username: matched.username,
+      label: matched.label || '',
+      email: matched.email || null,
+      phone: matched.phone || null,
+      role: 'sub_admin',
+      permissions: sanitizePermissions(matched.permissions),
+      isActive: true,
+      tokenVersion: Number(matched.tokenVersion || 1),
+    },
+  };
 }
 
 function isReservedAdminUsername(username: string): boolean {
@@ -656,12 +1030,24 @@ function isReservedAdminUsername(username: string): boolean {
   const envUser = getEnvAdminUsername();
   if (envUser && norm === envUser) return true;
   if (adminConfig.adminUsername && norm === adminConfig.adminUsername.toLowerCase()) return true;
+  for (const a of adminsById.values()) {
+    if (a.username && a.username.toLowerCase() === norm) return true;
+  }
   return false;
 }
 
-function createAdminSession(): string {
+function createAdminSession(admin?: AuthenticatedAdmin): string {
+  const profile = admin || getSuperAdminProfile();
   const token = crypto.randomBytes(32).toString('hex');
-  adminSessionsByToken.set(token, Date.now());
+  const now = Date.now();
+  adminSessionsByToken.set(token, now);
+  adminSessionMetaByToken.set(token, {
+    adminId: profile.id,
+    role: profile.role,
+    username: profile.username,
+    tokenVersion: profile.tokenVersion,
+    createdAt: now,
+  });
   saveStore();
   return token;
 }
@@ -674,12 +1060,66 @@ function getAdminToken(req: Request): string | null {
   return token;
 }
 
-function requireAdmin(req: Request, res: Response): boolean {
-  if (!getAdminToken(req)) {
-    res.status(401).json({ error: 'ADMIN_UNAUTHORIZED', message: 'Please log in as admin.' });
-    return false;
+function getAuthenticatedAdmin(req: Request): AuthenticatedAdmin | null {
+  const token = getAdminToken(req);
+  if (!token) return null;
+  const meta = adminSessionMetaByToken.get(token);
+  if (!meta || meta.role === 'super_admin' || meta.adminId === 'super_admin') {
+    return getSuperAdminProfile();
   }
-  return true;
+  const sub = adminsById.get(meta.adminId);
+  if (!sub || sub.isActive === false) return null;
+  if (Number(meta.tokenVersion || 1) !== Number(sub.tokenVersion || 1)) return null;
+  return {
+    id: sub.id,
+    username: sub.username,
+    label: sub.label || '',
+    email: sub.email || null,
+    phone: sub.phone || null,
+    role: 'sub_admin',
+    permissions: sanitizePermissions(sub.permissions),
+    isActive: true,
+    tokenVersion: Number(sub.tokenVersion || 1),
+  };
+}
+
+function requireAdmin(req: Request, res: Response): AuthenticatedAdmin | null {
+  const admin = getAuthenticatedAdmin(req);
+  if (!admin) {
+    res.status(401).json({ error: 'ADMIN_UNAUTHORIZED', message: 'Please log in as admin.' });
+    return null;
+  }
+  return admin;
+}
+
+function requireSuperAdmin(req: Request, res: Response): AuthenticatedAdmin | null {
+  const admin = requireAdmin(req, res);
+  if (!admin) return null;
+  if (admin.role !== 'super_admin') {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'Only the Super Admin can perform this action.' });
+    return null;
+  }
+  return admin;
+}
+
+function requireAdminPermission(
+  req: Request,
+  res: Response,
+  required: AdminPermission | AdminPermission[],
+): AuthenticatedAdmin | null {
+  const admin = requireAdmin(req, res);
+  if (!admin) return null;
+  if (admin.role === 'super_admin') return admin;
+  const list = Array.isArray(required) ? required : [required];
+  const hasAny = list.some((p) => admin.permissions.includes(p));
+  if (!hasAny) {
+    res.status(403).json({
+      error: 'FORBIDDEN',
+      message: 'You do not have permission to perform this action.',
+    });
+    return null;
+  }
+  return admin;
 }
 
 function sanitizeDisplayFileName(raw: string, fallbackExt: string): string {
@@ -702,7 +1142,15 @@ const standardJsonParser = express.json({
   },
 });
 
+const withdrawalIdempotencyMap = new Map<string, string>();
+
 app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+  }
   if (req.path === '/api/paystack/upload-receipt' || req.path === '/api/tasks/post-meal') {
     next();
     return;
@@ -739,11 +1187,18 @@ app.get('/api/config/status', (_req: Request, res: Response) => {
   res.json({
     paystackConfigured: Boolean(getPaystackSecretKey()),
     paystackMode: getPaystackMode(),
+    jwtSecretConfigured: (process.env.JWT_SECRET || '').trim().length >= 32,
     whatsappGroupConfigured: Boolean(getSafeWhatsAppGroupUrl()),
+    whatsappAccessMode: getWhatsAppAccessMode(),
     minWithdrawalNaira: getMinWithdrawalNaira(),
     plans: PLANS,
     allPlans: getAllPlans(),
   });
+});
+
+app.get('/api/config/whatsapp', (req: Request, res: Response) => {
+  const auth = getAuthenticatedMember(req);
+  res.json(getWhatsAppAccessForMember(auth?.member || null));
 });
 
 // Upload payment receipt linked to a pending or verified Paystack reference, then return WhatsApp group URL
@@ -760,24 +1215,47 @@ app.post(
     const senderNote =
       typeof body.senderNote === 'string' ? body.senderNote.replace(/[\r\n\0]/g, ' ').trim().slice(0, 120) : '';
 
-    if (!pendingToken) {
-      res.status(401).json({ error: 'UNAUTHORIZED', message: 'Payment session expired. Please register again.' });
-      return;
+    const authMember = getAuthenticatedMember(req);
+    let member: MemberRecord | undefined;
+    let effectiveRef = reference;
+
+    if (authMember) {
+      member = authMember.member;
+      if (!effectiveRef) {
+        effectiveRef = member.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+      }
+      if (!paymentsByRef.has(effectiveRef)) {
+        paymentsByRef.set(effectiveRef, {
+          reference: effectiveRef,
+          memberId: member.id,
+          plan: member.plan,
+          expectedAmountKobo: PLANS[member.plan].amountKobo,
+          verified: false,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    } else {
+      if (!pendingToken) {
+        res.status(401).json({ error: 'UNAUTHORIZED', message: 'Payment session expired. Please log in to upload your receipt.' });
+        return;
+      }
+      if (!REF_RE.test(effectiveRef)) {
+        res.status(400).json({ error: 'INVALID_REFERENCE', message: 'Invalid payment reference.' });
+        return;
+      }
+      const memberId = pendingTokenToMemberId.get(pendingToken);
+      member = memberId ? membersById.get(memberId) : undefined;
+      const payment = paymentsByRef.get(effectiveRef);
+      if (!member || !payment || payment.memberId !== member.id) {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Could not verify ownership of this payment reference.',
+        });
+        return;
+      }
     }
-    if (!REF_RE.test(reference)) {
+    if (!REF_RE.test(effectiveRef)) {
       res.status(400).json({ error: 'INVALID_REFERENCE', message: 'Invalid payment reference.' });
-      return;
-    }
-
-    const memberId = pendingTokenToMemberId.get(pendingToken);
-    const member = memberId ? membersById.get(memberId) : undefined;
-    const payment = paymentsByRef.get(reference);
-
-    if (!member || !payment || payment.memberId !== member.id) {
-      res.status(403).json({
-        error: 'FORBIDDEN',
-        message: 'Could not verify ownership of this payment reference.',
-      });
       return;
     }
 
@@ -842,7 +1320,7 @@ app.post(
     const originalName = sanitizeDisplayFileName(fileNameRaw, rule.ext);
     const record: ReceiptRecord = {
       id: receiptId,
-      reference,
+      reference: effectiveRef,
       memberId: member.id,
       originalName,
       storedFileName,
@@ -851,11 +1329,12 @@ app.post(
       senderNote,
       uploadedAt: new Date().toISOString(),
     };
-    receiptsByRef.set(reference, record);
+    receiptsByRef.set(effectiveRef, record);
     receiptsById.set(record.id, record);
+    saveStore();
     broadcastEvent('receipts:updated');
 
-    const whatsappGroupUrl = getSafeWhatsAppGroupUrl();
+    const waAccess = getWhatsAppAccessForMember(member);
     const sessionToken = createSessionToken(member.id);
 
     res.json({
@@ -869,8 +1348,9 @@ app.post(
         senderNote: record.senderNote,
         uploadedAt: record.uploadedAt,
       },
-      whatsappGroupUrl,
-      whatsappGroupConfigured: Boolean(whatsappGroupUrl),
+      whatsappGroupUrl: waAccess.unlocked ? waAccess.url : null,
+      whatsappGroupConfigured: waAccess.configured,
+      whatsappGroup: waAccess,
       sessionToken,
       member: sanitizeMember(member),
     });
@@ -881,117 +1361,125 @@ app.post(
 app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
   const secretKey = getPaystackSecretKey();
   const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const existingAuth = getAuthenticatedMember(req);
 
-  const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
-  const usernameRaw = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-  const password = typeof body.password === 'string' ? body.password : '';
-  const planRaw = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
+  let member: MemberRecord;
+  let plan: PlanId;
+  let reference: string;
 
-  if (fullName.length < 2 || fullName.length > 100) {
-    res.status(400).json({ error: 'INVALID_NAME', message: 'Please enter your full name.' });
-    return;
-  }
-  const username = usernameRaw || email.split('@')[0] || 'member';
-  if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
-    res.status(400).json({
-      error: 'INVALID_USERNAME',
-      message: 'Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).',
-    });
-    return;
-  }
-  if (!EMAIL_RE.test(email)) {
-    res.status(400).json({ error: 'INVALID_EMAIL', message: 'Please enter a valid email address.' });
-    return;
-  }
-  if (phone.replace(/\D/g, '').length < 10) {
-    res.status(400).json({ error: 'INVALID_PHONE', message: 'Please enter a valid phone number.' });
-    return;
-  }
-  if (password.length < 4) {
-    res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be 4 characters or more.' });
-    return;
-  }
-  if (planRaw !== 'magnate' && planRaw !== 'tycoon') {
-    res.status(400).json({ error: 'INVALID_PLAN', message: 'Please select either Magnate or Tycoon.' });
-    return;
-  }
+  if (existingAuth && !body.password) {
+    const planRaw = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : existingAuth.member.plan;
+    if (planRaw !== 'magnate' && planRaw !== 'tycoon') {
+      res.status(400).json({ error: 'INVALID_PLAN', message: 'Please select either Magnate or Tycoon.' });
+      return;
+    }
+    plan = planRaw;
+    member = existingAuth.member;
+    member.plan = plan;
+    reference = `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+    member.paystackReference = reference;
+  } else {
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    const usernameRaw = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const planRaw = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
 
-  const plan: PlanId = planRaw;
-  const spec = PLANS[plan];
-
-  const existingId = memberIdByEmail.get(email);
-  if (existingId) {
-    const existing = membersById.get(existingId);
-    if (existing && existing.status === 'active') {
-      res.status(409).json({
-        error: 'EMAIL_EXISTS',
-        message: 'An active Impactra account with this email already exists. Please log in instead.',
+    if (fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'INVALID_NAME', message: 'Please enter your full name.' });
+      return;
+    }
+    const username = usernameRaw || email.split('@')[0] || 'member';
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      res.status(400).json({
+        error: 'INVALID_USERNAME',
+        message: 'Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).',
       });
       return;
     }
+    if (!EMAIL_RE.test(email)) {
+      res.status(400).json({ error: 'INVALID_EMAIL', message: 'Please enter a valid email address.' });
+      return;
+    }
+    if (phone.replace(/\D/g, '').length < 10) {
+      res.status(400).json({ error: 'INVALID_PHONE', message: 'Please enter a valid phone number.' });
+      return;
+    }
+    if (password.length < 4) {
+      res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be 4 characters or more.' });
+      return;
+    }
+    if (planRaw !== 'magnate' && planRaw !== 'tycoon') {
+      res.status(400).json({ error: 'INVALID_PLAN', message: 'Please select either Magnate or Tycoon.' });
+      return;
+    }
+
+    plan = planRaw;
+    const existingId = memberIdByEmail.get(email);
+    if (existingId) {
+      const existing = membersById.get(existingId);
+      if (existing && existing.status === 'active') {
+        res.status(409).json({
+          error: 'EMAIL_EXISTS',
+          message: 'An active Impactra account with this email already exists. Please log in instead.',
+        });
+        return;
+      }
+    }
+    if (isReservedAdminUsername(username)) {
+      res.status(409).json({
+        error: 'USERNAME_TAKEN',
+        message: 'This username is unavailable. Please choose a different username.',
+      });
+      return;
+    }
+    const existingUsernameId = memberIdByUsername.get(username);
+    if (existingUsernameId && existingUsernameId !== existingId) {
+      res.status(409).json({
+        error: 'USERNAME_TAKEN',
+        message: 'This username is already taken. Please choose another username.',
+      });
+      return;
+    }
+
+    reference = `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+    const { salt, hash } = hashPassword(password);
+    const memberId = existingId || `mem_${crypto.randomBytes(8).toString('hex')}`;
+    const prev = existingId ? membersById.get(existingId) : undefined;
+
+    member = {
+      id: memberId,
+      fullName,
+      username,
+      email,
+      phone,
+      passwordSalt: salt,
+      passwordHash: hash,
+      plan,
+      status: 'pending',
+      paystackReference: reference,
+      walletBalance: prev?.walletBalance || 0,
+      foodStreak: prev?.foodStreak || 0,
+      lastMealAt: prev?.lastMealAt || null,
+      lastStreakAt: prev?.lastStreakAt || null,
+      completedCustomJobs: prev?.completedCustomJobs || {},
+      mealPosts: prev?.mealPosts || [],
+      withdrawals: prev?.withdrawals || [],
+      activity: prev?.activity || [],
+      createdAt: prev?.createdAt || new Date().toISOString(),
+      activatedAt: null,
+    };
+
+    membersById.set(memberId, member);
+    memberIdByEmail.set(email, memberId);
+    memberIdByUsername.set(username, memberId);
   }
 
-  if (isReservedAdminUsername(username)) {
-    res.status(409).json({
-      error: 'USERNAME_TAKEN',
-      message: 'This username is unavailable. Please choose a different username.',
-    });
-    return;
-  }
-
-  const existingUsernameId = memberIdByUsername.get(username);
-  if (existingUsernameId && existingUsernameId !== existingId) {
-    res.status(409).json({
-      error: 'USERNAME_TAKEN',
-      message: 'This username is already taken. Please choose another username.',
-    });
-    return;
-  }
-
-  if (!secretKey) {
-    res.status(503).json({
-      error: 'PAYSTACK_NOT_CONFIGURED',
-      message:
-        'Paystack is not configured yet. Add your PAYSTACK_SECRET_KEY in Settings → Secrets to accept live or test Paystack payments.',
-    });
-    return;
-  }
-
-  const reference = `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
-  const { salt, hash } = hashPassword(password);
-  const memberId = existingId || `mem_${crypto.randomBytes(8).toString('hex')}`;
-
-  const member: MemberRecord = {
-    id: memberId,
-    fullName,
-    username,
-    email,
-    phone,
-    passwordSalt: salt,
-    passwordHash: hash,
-    plan,
-    status: 'pending',
-    paystackReference: reference,
-    walletBalance: 0,
-    foodStreak: 0,
-    lastMealAt: null,
-    lastStreakAt: null,
-    completedCustomJobs: {},
-    mealPosts: [],
-    withdrawals: [],
-    activity: [],
-    createdAt: new Date().toISOString(),
-    activatedAt: null,
-  };
-
-  membersById.set(memberId, member);
-  memberIdByEmail.set(email, memberId);
-  memberIdByUsername.set(username, memberId);
+  const spec = PLANS[plan];
   paymentsByRef.set(reference, {
     reference,
-    memberId,
+    memberId: member.id,
     plan,
     expectedAmountKobo: spec.amountKobo,
     verified: false,
@@ -1000,8 +1488,25 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
 
   const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
   const pendingToken = crypto.randomBytes(24).toString('hex');
-  pendingTokenToMemberId.set(pendingToken, memberId);
+  pendingTokenToMemberId.set(pendingToken, member.id);
+  const sessionToken = createSessionToken(member.id);
   saveStore();
+  broadcastEvent('members:updated');
+
+  if (!secretKey) {
+    res.status(503).json({
+      status: false,
+      accountCreated: true,
+      error: 'PAYSTACK_NOT_CONFIGURED',
+      reference,
+      pendingToken,
+      sessionToken,
+      member: sanitizeMember(member),
+      message:
+        'Your account has been created with Payment Pending! Paystack is not configured yet — you can open your dashboard or log in anytime.',
+    });
+    return;
+  }
 
   try {
     const paystackRes = await fetch('https://api.paystack.co/charge', {
@@ -1011,7 +1516,7 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        email,
+        email: member.email,
         amount: spec.amountKobo,
         currency: 'NGN',
         reference,
@@ -1019,9 +1524,10 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
           account_expires_at: expiresAt,
         },
         metadata: {
-          member_id: memberId,
-          full_name: fullName,
-          phone,
+          member_id: member.id,
+          full_name: member.fullName,
+          username: member.username,
+          phone: member.phone,
           plan,
           plan_name: spec.name,
         },
@@ -1045,25 +1551,30 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     const tx = data.data;
     if (!paystackRes.ok || !data.status || !tx?.account_number) {
       res.status(502).json({
+        status: false,
+        accountCreated: true,
         error: 'PAYSTACK_TRANSFER_FAILED',
+        reference,
+        pendingToken,
+        sessionToken,
+        member: sanitizeMember(member),
         message:
           data.message ||
-          'Paystack could not generate a bank transfer virtual account right now. Please confirm Pay with Transfer is enabled in your Paystack Dashboard.',
+          'Your account was created, but Paystack could not generate a bank transfer virtual account right now. You can open your dashboard or retry payment later.',
       });
       return;
     }
 
-    const sessionToken = createSessionToken(member.id);
-    broadcastEvent('members:updated');
-
     res.json({
+      status: true,
+      accountCreated: true,
       mode: 'bank_transfer',
       reference: tx.reference || reference,
       pendingToken,
       sessionToken,
       member: sanitizeMember(member),
       plan,
-      firstName: fullName.split(/\s+/)[0] || fullName,
+      firstName: member.fullName.split(/\s+/)[0] || member.fullName,
       accountNumber: tx.account_number,
       accountName: tx.account_name || 'IMPACTRA NETWORK',
       bankName: tx.bank?.name || 'Paystack Virtual Bank',
@@ -1074,8 +1585,15 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     });
   } catch {
     res.status(502).json({
+      status: false,
+      accountCreated: true,
       error: 'PAYSTACK_NETWORK_ERROR',
-      message: 'Unable to reach Paystack right now. Please check your connection and try again.',
+      reference,
+      pendingToken,
+      sessionToken,
+      member: sanitizeMember(member),
+      message:
+        'Your account was created, but we could not reach Paystack right now. You can open your dashboard or retry payment anytime.',
     });
   }
 });
@@ -1362,7 +1880,152 @@ app.post('/api/paystack/webhook', (req: RawBodyRequest, res: Response) => {
   res.status(200).send('OK');
 });
 
-// Unified login route (supports member email/username + admin username seamlessly)
+// Register unpaid member account immediately (before Paystack checkout)
+app.post('/api/auth/register', (req: Request, res: Response) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+  const usernameRaw = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const planRaw = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
+
+  if (fullName.length < 2 || fullName.length > 100) {
+    res.status(400).json({ ok: false, error: 'INVALID_NAME', message: 'Please enter your full name.' });
+    return;
+  }
+  const username = usernameRaw || email.split('@')[0] || 'member';
+  if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+    res.status(400).json({
+      ok: false,
+      error: 'INVALID_USERNAME',
+      message: 'Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).',
+    });
+    return;
+  }
+  if (isReservedAdminUsername(username)) {
+    res.status(409).json({
+      ok: false,
+      error: 'USERNAME_TAKEN',
+      message: 'This username is unavailable. Please choose a different username.',
+    });
+    return;
+  }
+  if (!EMAIL_RE.test(email)) {
+    res.status(400).json({ ok: false, error: 'INVALID_EMAIL', message: 'Please enter a valid email address.' });
+    return;
+  }
+  if (phone.replace(/\D/g, '').length < 10) {
+    res.status(400).json({ ok: false, error: 'INVALID_PHONE', message: 'Please enter a valid phone number.' });
+    return;
+  }
+  if (password.length < 4) {
+    res.status(400).json({ ok: false, error: 'WEAK_PASSWORD', message: 'Password must be 4 characters or more.' });
+    return;
+  }
+  if (planRaw !== 'magnate' && planRaw !== 'tycoon') {
+    res.status(400).json({ ok: false, error: 'INVALID_PLAN', message: 'Please select either Magnate or Tycoon.' });
+    return;
+  }
+
+  const plan: PlanId = planRaw;
+  const existingId = memberIdByEmail.get(email);
+  const existing = existingId ? membersById.get(existingId) : undefined;
+  if (existing && existing.status === 'active') {
+    res.status(409).json({
+      ok: false,
+      error: 'EMAIL_EXISTS',
+      message: 'An active Impactra account with this email already exists. Please log in instead.',
+    });
+    return;
+  }
+  const existingUsernameId = memberIdByUsername.get(username);
+  if (existingUsernameId && existingUsernameId !== existingId) {
+    res.status(409).json({
+      ok: false,
+      error: 'USERNAME_TAKEN',
+      message: 'This username is already taken. Please choose another username.',
+    });
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const memberId = existingId || `mem_${crypto.randomBytes(8).toString('hex')}`;
+  const reference = existing?.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+
+  const member: MemberRecord = {
+    id: memberId,
+    fullName,
+    username,
+    email,
+    phone,
+    passwordSalt: salt,
+    passwordHash: hash,
+    plan,
+    status: 'pending',
+    paystackReference: reference,
+    walletBalance: existing?.walletBalance || 0,
+    foodStreak: existing?.foodStreak || 0,
+    lastMealAt: existing?.lastMealAt || null,
+    lastStreakAt: existing?.lastStreakAt || null,
+    completedCustomJobs: existing?.completedCustomJobs || {},
+    mealPosts: existing?.mealPosts || [],
+    withdrawals: existing?.withdrawals || [],
+    activity: existing?.activity || [],
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    activatedAt: null,
+  };
+
+  membersById.set(memberId, member);
+  memberIdByEmail.set(email, memberId);
+  memberIdByUsername.set(username, memberId);
+  paymentsByRef.set(reference, {
+    reference,
+    memberId,
+    plan,
+    expectedAmountKobo: PLANS[plan].amountKobo,
+    verified: false,
+    createdAt: new Date().toISOString(),
+  });
+  const pendingToken = crypto.randomBytes(24).toString('hex');
+  pendingTokenToMemberId.set(pendingToken, memberId);
+  const token = createSessionToken(member.id);
+  saveStore();
+  broadcastEvent('members:updated');
+
+  res.status(201).json({
+    ok: true,
+    role: 'member',
+    token,
+    sessionToken: token,
+    pendingToken,
+    reference,
+    member: sanitizeMember(member),
+  });
+});
+
+// Dedicated admin login alias (in addition to unified /api/auth/login)
+app.post('/api/admin/login', (req: Request, res: Response) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const identifier = String(body.identifier ?? body.email ?? body.username ?? body.phone ?? '').trim();
+  const password = typeof body.password === 'string' ? body.password : '';
+  const verified = verifyAdminLogin(identifier, password);
+  if (!verified.ok) {
+    if (verified.reason === 'suspended') {
+      res.status(403).json({ error: 'ACCOUNT_SUSPENDED', message: 'This admin account is suspended.' });
+      return;
+    }
+    res.status(401).json({
+      error: 'INVALID_CREDENTIALS',
+      message: 'Incorrect admin username, email, phone, or password.',
+    });
+    return;
+  }
+  const token = createAdminSession(verified.admin);
+  res.json({ ok: true, role: 'admin', token, admin: verified.admin });
+});
+
+// Unified login route (supports member email/username + super_admin/sub_admin username/email/phone)
 app.post('/api/auth/login', (req: Request, res: Response) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const identifierRaw =
@@ -1372,26 +2035,45 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
         ? body.email
         : typeof body.username === 'string'
           ? body.username
-          : '';
+          : typeof body.phone === 'string'
+            ? body.phone
+            : '';
   const identifier = identifierRaw.trim().toLowerCase();
   const password = typeof body.password === 'string' ? body.password : '';
 
   if (!identifier || !password) {
-    res.status(400).json({ error: 'INVALID_CREDENTIALS', message: 'Enter your username or email and password.' });
+    res.status(400).json({
+      error: 'INVALID_CREDENTIALS',
+      message: 'Enter your username, email, or phone and password.',
+    });
     return;
   }
 
-  // Check admin credentials first (no separate admin login form exposed to users)
-  if (isAdminConfigured() && verifyAdminCredentials(identifier, password)) {
-    const adminToken = createAdminSession();
-    res.json({ role: 'admin', token: adminToken });
+  const adminCheck = verifyAdminLogin(identifierRaw, password);
+  if (adminCheck.ok) {
+    const adminToken = createAdminSession(adminCheck.admin);
+    res.json({ role: 'admin', token: adminToken, admin: adminCheck.admin });
+    return;
+  }
+  if (adminCheck.reason === 'suspended') {
+    res.status(403).json({
+      error: 'ACCOUNT_SUSPENDED',
+      message: 'This admin account has been suspended. Contact the Super Admin.',
+    });
     return;
   }
 
   const memberId = memberIdByEmail.get(identifier) || memberIdByUsername.get(identifier);
   const member = memberId ? membersById.get(memberId) : undefined;
   if (!member || !verifyPassword(password, member.passwordSalt, member.passwordHash)) {
-    res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect username, email, or password.' });
+    res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Incorrect username, email, phone, or password.' });
+    return;
+  }
+  if (member.isActive === false) {
+    res.status(403).json({
+      error: 'ACCOUNT_SUSPENDED',
+      message: 'Your account has been suspended. Please contact support.',
+    });
     return;
   }
 
@@ -1411,7 +2093,9 @@ app.get('/api/me', (req: Request, res: Response) => {
 app.post('/api/auth/logout', (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    sessionsByToken.delete(authHeader.slice('Bearer '.length).trim());
+    const t = authHeader.slice('Bearer '.length).trim();
+    sessionsByToken.delete(t);
+    sessionMetaByToken.delete(t);
     saveStore();
   }
   res.json({ ok: true });
@@ -1678,8 +2362,25 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
   const accountNumber = typeof body.accountNumber === 'string' ? body.accountNumber.replace(/\D/g, '') : '';
   const accountName = typeof body.accountName === 'string' ? body.accountName.trim() : '';
   const amount = Number(body.amount);
+  const idemRaw =
+    typeof body.idempotencyKey === 'string'
+      ? body.idempotencyKey.trim()
+      : String(req.headers['idempotency-key'] || '').trim();
+  const idemKey = /^[A-Za-z0-9_-]{8,100}$/.test(idemRaw) ? `${auth.member.id}:${idemRaw}` : '';
   const minWithdrawal = getMinWithdrawalNaira();
   const bankCode = NIGERIAN_BANK_CODES[bankName] || '';
+
+  if (idemKey && withdrawalIdempotencyMap.has(idemKey)) {
+    const existingId = withdrawalIdempotencyMap.get(idemKey)!;
+    const existing = withdrawalsById.get(existingId);
+    res.json({
+      ok: true,
+      deduplicated: true,
+      withdrawal: existing || null,
+      member: sanitizeMember(auth.member),
+    });
+    return;
+  }
 
   if (!bankCode) {
     res.status(400).json({ error: 'INVALID_BANK', message: 'Please select a supported Nigerian bank.' });
@@ -1693,7 +2394,7 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
     res.status(400).json({ error: 'INVALID_NAME', message: 'Please confirm your account name.' });
     return;
   }
-  if (!Number.isFinite(amount) || amount < minWithdrawal) {
+  if (!Number.isFinite(amount) || amount <= 0 || amount < minWithdrawal) {
     res.status(400).json({
       error: 'MIN_WITHDRAWAL',
       message: `Minimum withdrawal is ₦${minWithdrawal.toLocaleString()}.`,
@@ -1710,6 +2411,7 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
   auth.member.walletBalance -= roundedAmount;
 
   const wdrId = `wdr_${crypto.randomBytes(6).toString('hex')}`;
+  if (idemKey) withdrawalIdempotencyMap.set(idemKey, wdrId);
   const paystackReference = `IMPW_${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 
   const record: WithdrawalRecord = {
@@ -1756,10 +2458,13 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
 
 // Admin Panel API routes
 app.get('/api/admin/status', (req: Request, res: Response) => {
+  const admin = getAuthenticatedAdmin(req);
   res.json({
-    configured: isAdminConfigured(),
+    configured: isAdminConfigured() || adminsById.size > 0,
     envOverride: Boolean(getEnvAdminUsername() && getEnvAdminPasscode()),
-    authenticated: Boolean(getAdminToken(req)),
+    jwtSecretConfigured: (process.env.JWT_SECRET || '').trim().length >= 32,
+    authenticated: Boolean(admin),
+    admin,
   });
 });
 
@@ -1806,12 +2511,14 @@ app.post('/api/admin/claim', (req: Request, res: Response) => {
     return;
   }
 
-  const token = createAdminSession();
+  const superProfile = getSuperAdminProfile();
+  const token = createAdminSession(superProfile);
   res.json({
     ok: true,
     token,
     configured: true,
     envOverride: false,
+    admin: superProfile,
   });
 });
 
@@ -1819,14 +2526,17 @@ app.post('/api/admin/logout', (req: Request, res: Response) => {
   const token = getAdminToken(req);
   if (token) {
     adminSessionsByToken.delete(token);
+    adminSessionMetaByToken.delete(token);
     saveStore();
   }
   res.json({ ok: true });
 });
 
 app.get('/api/admin/overview', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const effective = getEffectiveWhatsAppGroup();
+  const canViewSettings = admin.role === 'super_admin' || admin.permissions.includes('settings');
   let activeMembers = 0;
   let pendingMembers = 0;
   for (const member of membersById.values()) {
@@ -1839,9 +2549,12 @@ app.get('/api/admin/overview', (req: Request, res: Response) => {
   }
 
   res.json({
+    admin,
     paystackMode: getPaystackMode(),
-    whatsappGroupUrl: effective.url,
+    whatsappGroupUrl: canViewSettings ? effective.url : null,
     whatsappSource: effective.source,
+    whatsappAccessMode: getWhatsAppAccessMode(),
+    whatsappGroupConfigured: Boolean(effective.url),
     envWhatsappConfigured: Boolean(normalizeWhatsAppUrl(process.env.WHATSAPP_GROUP_URL || '')),
     minWithdrawalNaira: getMinWithdrawalNaira(),
     stats: {
@@ -1857,7 +2570,8 @@ app.get('/api/admin/overview', (req: Request, res: Response) => {
 });
 
 app.put('/api/admin/settings', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'settings');
+  if (!admin) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
 
   let nextMin = getMinWithdrawalNaira();
@@ -1873,10 +2587,42 @@ app.put('/api/admin/settings', (req: Request, res: Response) => {
     nextMin = Math.floor(minAmt);
   }
 
+  let nextMode = getWhatsAppAccessMode();
+  if (body.whatsappAccessMode !== undefined) {
+    if (!WHATSAPP_ACCESS_MODES.has(body.whatsappAccessMode as WhatsAppAccessMode)) {
+      res.status(400).json({
+        error: 'INVALID_ACCESS_MODE',
+        message: 'Choose paid_only, receipt_submitted, or all_users.',
+      });
+      return;
+    }
+    nextMode = body.whatsappAccessMode as WhatsAppAccessMode;
+  }
+
+  let nextWaUrl = adminConfig.whatsappGroupUrl ?? null;
+  if (body.whatsappGroupUrl !== undefined) {
+    const rawUrl = typeof body.whatsappGroupUrl === 'string' ? body.whatsappGroupUrl.trim() : '';
+    if (!rawUrl) {
+      nextWaUrl = null;
+    } else {
+      const validated = normalizeWhatsAppUrl(rawUrl);
+      if (!validated) {
+        res.status(400).json({
+          error: 'INVALID_WHATSAPP_URL',
+          message: 'Enter a valid link starting with https://chat.whatsapp.com/ or https://wa.me/.',
+        });
+        return;
+      }
+      nextWaUrl = validated;
+    }
+  }
+
   try {
     persistAdminConfig({
       ...adminConfig,
       minWithdrawalNaira: nextMin,
+      whatsappAccessMode: nextMode,
+      whatsappGroupUrl: nextWaUrl,
       updatedAt: new Date().toISOString(),
     });
   } catch {
@@ -1884,17 +2630,28 @@ app.put('/api/admin/settings', (req: Request, res: Response) => {
     return;
   }
 
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'settings.updated',
+    targetType: 'settings',
+    details: `Updated settings (minWithdrawal: ₦${nextMin.toLocaleString()}, whatsappAccessMode: ${nextMode}).`,
+  });
+  saveStore();
   broadcastEvent('settings:updated');
   broadcastEvent('members:updated');
+  const effective = getEffectiveWhatsAppGroup();
   res.json({
     ok: true,
     minWithdrawalNaira: nextMin,
+    whatsappAccessMode: nextMode,
+    whatsappGroupUrl: effective.url,
+    whatsappSource: effective.source,
   });
 });
 
 // Admin Members Management: view, manually credit/adjust balance with comment
 app.get('/api/admin/members', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, ['users_view', 'users_manage', 'password_reset'])) return;
   const list = Array.from(membersById.values())
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .map((m) => {
@@ -1908,6 +2665,7 @@ app.get('/api/admin/members', (req: Request, res: Response) => {
         plan: safe.plan,
         planName: safe.planName,
         status: safe.status,
+        isActive: safe.isActive,
         walletBalance: safe.walletBalance,
         totalEarned: safe.totalEarned,
         receiptsCount: safe.depositComments.length,
@@ -1920,7 +2678,8 @@ app.get('/api/admin/members', (req: Request, res: Response) => {
 });
 
 app.post('/api/admin/members/:id/credit', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, ['users_manage', 'receipts', 'withdrawals']);
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   const member = membersById.get(id);
   if (!member) {
@@ -1983,6 +2742,15 @@ app.post('/api/admin/members/:id/credit', (req: Request, res: Response) => {
     member.activatedAt = new Date().toISOString();
   }
 
+  appendAuditLog({
+    actorAdmin: admin,
+    action: `member.wallet.${mode}`,
+    targetType: 'member',
+    targetId: member.id,
+    targetLabel: member.username || member.email,
+    amountNaira: delta,
+    details: `${label} (previous: ₦${previousBalance.toLocaleString()}, new: ₦${member.walletBalance.toLocaleString()}).${comment ? ` Note: ${comment}` : ''}`,
+  });
   broadcastEvent('members:updated');
   res.json({
     ok: true,
@@ -1995,7 +2763,7 @@ app.post('/api/admin/members/:id/credit', (req: Request, res: Response) => {
 
 // Admin Withdrawals Review + Real Paystack Transfer Approval
 app.get('/api/admin/withdrawals', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'withdrawals')) return;
   const list = Array.from(withdrawalsById.values()).sort((a, b) =>
     b.createdAt.localeCompare(a.createdAt),
   );
@@ -2003,7 +2771,8 @@ app.get('/api/admin/withdrawals', (req: Request, res: Response) => {
 });
 
 app.post('/api/admin/withdrawals/:id/approve', async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'withdrawals');
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   const record = withdrawalsById.get(id);
   if (!record) {
@@ -2115,7 +2884,8 @@ app.post('/api/admin/withdrawals/:id/approve', async (req: Request, res: Respons
 });
 
 app.post('/api/admin/withdrawals/:id/reject', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'withdrawals');
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   const record = withdrawalsById.get(id);
   if (!record) {
@@ -2137,12 +2907,13 @@ app.post('/api/admin/withdrawals/:id/reject', (req: Request, res: Response) => {
 
 // Admin Jobs CRUD (default tasks remain untouched)
 app.get('/api/admin/jobs', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'tasks')) return;
   res.json({ jobs: getCustomJobs() });
 });
 
 app.post('/api/admin/jobs', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'tasks');
+  if (!admin) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const title = typeof body.title === 'string' ? body.title.trim().slice(0, 80) : '';
   const description = typeof body.description === 'string' ? body.description.trim().slice(0, 220) : '';
@@ -2194,8 +2965,60 @@ app.post('/api/admin/jobs', (req: Request, res: Response) => {
   res.json({ ok: true, job, jobs: getCustomJobs() });
 });
 
+app.patch('/api/admin/jobs/:id', (req: Request, res: Response) => {
+  const admin = requireAdminPermission(req, res, 'tasks');
+  if (!admin) return;
+  const id = String(req.params.id || '').trim();
+  const jobs = getCustomJobs();
+  const idx = jobs.findIndex((j) => j.id === id);
+  if (idx < 0) {
+    res.status(404).json({ error: 'JOB_NOT_FOUND', message: 'Task not found.' });
+    return;
+  }
+  const existing = jobs[idx];
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const next: CustomJobSpec = {
+    ...existing,
+    title: typeof body.title === 'string' && body.title.trim().length >= 3 ? body.title.trim().slice(0, 80) : existing.title,
+    description:
+      typeof body.description === 'string' && body.description.trim().length >= 5
+        ? body.description.trim().slice(0, 220)
+        : existing.description,
+    category:
+      body.category === 'food' || body.category === 'streaks' || body.category === 'more'
+        ? body.category
+        : existing.category,
+    targetPlan:
+      body.targetPlan === 'magnate' || body.targetPlan === 'tycoon' || body.targetPlan === 'all'
+        ? body.targetPlan
+        : existing.targetPlan,
+    rewardNaira:
+      body.rewardNaira !== undefined && Number.isFinite(Number(body.rewardNaira))
+        ? Math.max(50, Math.min(1000000, Math.floor(Number(body.rewardNaira))))
+        : existing.rewardNaira,
+    cooldownHours:
+      body.cooldownHours !== undefined && Number.isFinite(Number(body.cooldownHours))
+        ? Math.max(1, Math.min(720, Math.floor(Number(body.cooldownHours))))
+        : existing.cooldownHours,
+  };
+  const updated = [...jobs];
+  updated[idx] = next;
+  persistAdminConfig({ ...adminConfig, customJobs: updated, updatedAt: new Date().toISOString() });
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'job.updated',
+    targetType: 'job',
+    targetId: id,
+    targetLabel: next.title,
+    details: `Updated task "${next.title}" (₦${next.rewardNaira.toLocaleString()}).`,
+  });
+  broadcastEvent('jobs:updated');
+  res.json({ ok: true, job: next, jobs: updated });
+});
+
 app.delete('/api/admin/jobs/:id', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'tasks');
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   const next = getCustomJobs().filter((j) => j.id !== id);
   try {
@@ -2209,18 +3032,20 @@ app.delete('/api/admin/jobs/:id', (req: Request, res: Response) => {
     return;
   }
 
+  appendAuditLog({ actorAdmin: admin, action: 'job.deleted', targetType: 'job', targetId: id, details: `Deleted task ${id}.` });
   broadcastEvent('jobs:updated');
   res.json({ ok: true, jobs: next });
 });
 
 // Admin Plans CRUD (Magnate & Tycoon remain locked as default plans)
 app.get('/api/admin/plans', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'settings')) return;
   res.json({ plans: getAllPlans() });
 });
 
 app.post('/api/admin/plans', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'settings');
+  if (!admin) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
   const amountNaira = Number(body.amountNaira);
@@ -2278,7 +3103,8 @@ app.post('/api/admin/plans', (req: Request, res: Response) => {
 });
 
 app.delete('/api/admin/plans/:id', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'settings');
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   if (id === 'magnate' || id === 'tycoon') {
     res.status(400).json({ error: 'CANNOT_DELETE_DEFAULT', message: 'Default plans (Magnate and Tycoon) cannot be deleted.' });
@@ -2297,12 +3123,14 @@ app.delete('/api/admin/plans/:id', (req: Request, res: Response) => {
     return;
   }
 
+  appendAuditLog({ actorAdmin: admin, action: 'plan.deleted', targetType: 'plan', targetId: id, details: `Deleted plan ${id}.` });
   broadcastEvent('plans:updated');
   res.json({ ok: true, plans: getAllPlans() });
 });
 
 app.put('/api/admin/whatsapp-group', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'settings');
+  if (!admin) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
 
@@ -2312,17 +3140,30 @@ app.put('/api/admin/whatsapp-group', (req: Request, res: Response) => {
     if (!validated) {
       res.status(400).json({
         error: 'INVALID_WHATSAPP_URL',
-        message: 'Enter a valid HTTPS WhatsApp group link (for example: https://chat.whatsapp.com/...).',
+        message: 'Enter a valid HTTPS WhatsApp link starting with https://chat.whatsapp.com/ or https://wa.me/.',
       });
       return;
     }
     nextSavedUrl = validated;
   }
 
+  let nextAccessMode = getWhatsAppAccessMode();
+  if (body.accessMode !== undefined) {
+    if (!WHATSAPP_ACCESS_MODES.has(body.accessMode as WhatsAppAccessMode)) {
+      res.status(400).json({
+        error: 'INVALID_ACCESS_MODE',
+        message: 'Choose paid_only, receipt_submitted, or all_users.',
+      });
+      return;
+    }
+    nextAccessMode = body.accessMode as WhatsAppAccessMode;
+  }
+
   try {
     persistAdminConfig({
       ...adminConfig,
       whatsappGroupUrl: nextSavedUrl,
+      whatsappAccessMode: nextAccessMode,
       updatedAt: new Date().toISOString(),
     });
   } catch {
@@ -2330,17 +3171,25 @@ app.put('/api/admin/whatsapp-group', (req: Request, res: Response) => {
     return;
   }
 
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'whatsapp.updated',
+    targetType: 'settings',
+    details: `Updated WhatsApp invite (${nextSavedUrl ? 'set' : 'cleared'}, mode: ${nextAccessMode}).`,
+  });
+  saveStore();
   const effective = getEffectiveWhatsAppGroup();
   broadcastEvent('settings:updated');
   res.json({
     ok: true,
     whatsappGroupUrl: effective.url,
     whatsappSource: effective.source,
+    whatsappAccessMode: nextAccessMode,
   });
 });
 
 app.get('/api/admin/receipts', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'receipts')) return;
   const items = Array.from(receiptsById.values())
     .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt))
     .map((receipt) => {
@@ -2375,7 +3224,8 @@ app.get('/api/admin/receipts', (req: Request, res: Response) => {
 });
 
 app.post('/api/admin/receipts/:id/review', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdminPermission(req, res, 'receipts');
+  if (!admin) return;
   const id = String(req.params.id || '').trim();
   const receipt = receiptsById.get(id);
   if (!receipt) {
@@ -2391,7 +3241,12 @@ app.post('/api/admin/receipts/:id/review', (req: Request, res: Response) => {
 
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const action = body.action === 'approve' || body.action === 'reject' ? body.action : 'comment';
-  const adminComment = typeof body.adminComment === 'string' ? body.adminComment.trim().slice(0, 300) : '';
+  const adminComment =
+    typeof body.adminComment === 'string'
+      ? body.adminComment.trim().slice(0, 300)
+      : typeof body.comment === 'string'
+        ? body.comment.trim().slice(0, 300)
+        : '';
   const hasCredit = body.creditAmount !== undefined && body.creditAmount !== null && body.creditAmount !== '';
   const creditAmount = hasCredit ? Number(body.creditAmount) : 0;
 
@@ -2472,6 +3327,15 @@ app.post('/api/admin/receipts/:id/review', (req: Request, res: Response) => {
     }
   }
 
+  appendAuditLog({
+    actorAdmin: admin,
+    action: `receipt.${action}`,
+    targetType: 'receipt',
+    targetId: receipt.id,
+    targetLabel: receipt.reference,
+    amountNaira: action === 'approve' && creditAmount > 0 ? Math.floor(creditAmount) : null,
+    details: `${action} receipt ${receipt.reference} for ${member.username || member.email}.${adminComment ? ` Comment: ${adminComment}` : ''}`,
+  });
   broadcastEvent('receipts:updated');
   broadcastEvent('members:updated');
   res.json({
@@ -2489,7 +3353,7 @@ app.post('/api/admin/receipts/:id/review', (req: Request, res: Response) => {
 });
 
 app.get('/api/admin/receipts/:id/file', (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'receipts')) return;
   const id = String(req.params.id || '').trim();
   const record = receiptsById.get(id);
   if (!record) {
@@ -2507,6 +3371,343 @@ app.get('/api/admin/receipts/:id/file', (req: Request, res: Response) => {
   res.setHeader('Content-Type', record.mimeType);
   res.setHeader('Content-Disposition', `inline; filename="${record.originalName.replace(/"/g, '')}"`);
   fs.createReadStream(resolvedPath).pipe(res);
+});
+
+// Super Admin: Sub-Admin Management
+app.get('/api/admin/admins', (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const list = Array.from(adminsById.values())
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    .map(sanitizeAdminRecord);
+  res.json({ admins: list, availablePermissions: ADMIN_PERMISSIONS });
+});
+
+const SUB_ADMIN_ROLE_MAP: Record<string, { label: string; permissions: AdminPermission[] }> = {
+  receipt_officer: { label: 'Receipt Officer', permissions: ['receipts', 'users_view'] },
+  task_manager: { label: 'Task Manager', permissions: ['tasks', 'users_view'] },
+  support_agent: { label: 'Support Agent', permissions: ['password_reset', 'users_view'] },
+  payout_officer: { label: 'Payout Officer', permissions: ['withdrawals', 'users_view'] },
+  full_ops: {
+    label: 'Full Ops',
+    permissions: ['password_reset', 'receipts', 'tasks', 'users_view', 'users_manage', 'withdrawals'],
+  },
+};
+
+app.post('/api/admin/admins', (req: Request, res: Response) => {
+  const actor = requireSuperAdmin(req, res);
+  if (!actor) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const roleKey = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
+  const roleSpec = SUB_ADMIN_ROLE_MAP[roleKey] || null;
+  const permissions = roleSpec
+    ? sanitizePermissions(roleSpec.permissions)
+    : sanitizePermissions(body.permissions);
+  const label = roleSpec
+    ? roleSpec.label
+    : typeof body.label === 'string'
+      ? body.label.trim().slice(0, 80)
+      : '';
+
+  if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+    res.status(400).json({
+      error: 'INVALID_USERNAME',
+      message: 'Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).',
+    });
+    return;
+  }
+  if (!EMAIL_RE.test(email)) {
+    res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be between 6 and 128 characters.' });
+    return;
+  }
+  if (permissions.length === 0) {
+    res.status(400).json({ error: 'ROLE_REQUIRED', message: 'Select a valid role for this admin.' });
+    return;
+  }
+  if (isReservedAdminUsername(username) || memberIdByUsername.has(username)) {
+    res.status(409).json({ error: 'USERNAME_TAKEN', message: 'This username is already in use.' });
+    return;
+  }
+  if (Array.from(adminsById.values()).some((a) => a.email && a.email.toLowerCase() === email)) {
+    res.status(409).json({ error: 'EMAIL_EXISTS', message: 'Another admin already uses this email.' });
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const now = new Date().toISOString();
+  const id = `adm_${crypto.randomBytes(6).toString('hex')}`;
+  const record: AdminRecord = {
+    id,
+    username,
+    label,
+    email,
+    phone: null,
+    passwordSalt: salt,
+    passwordHash: hash,
+    role: 'sub_admin',
+    permissions,
+    isActive: true,
+    tokenVersion: 1,
+    lastLoginAt: null,
+    createdBy: actor.username,
+    createdAt: now,
+    updatedAt: now,
+  };
+  adminsById.set(id, record);
+  appendAuditLog({
+    actorAdmin: actor,
+    action: 'admin.created',
+    targetType: 'admin',
+    targetId: id,
+    targetLabel: username,
+    details: `Created sub-admin ${username}${label ? ` (${label})` : ''} with roles: ${permissions.join(', ')}.`,
+  });
+  saveStore();
+  res.status(201).json({
+    ok: true,
+    admin: sanitizeAdminRecord(record),
+  });
+});
+
+app.patch('/api/admin/admins/:id', (req: Request, res: Response) => {
+  const actor = requireSuperAdmin(req, res);
+  if (!actor) return;
+  const id = String(req.params.id || '').trim();
+  if (!id || id === 'super_admin') {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'The Super Admin account cannot be modified here.' });
+    return;
+  }
+  const record = adminsById.get(id);
+  if (!record) {
+    res.status(404).json({ error: 'ADMIN_NOT_FOUND', message: 'Sub-admin not found.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (body.label !== undefined) record.label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : '';
+  if (body.email !== undefined) {
+    const emailRaw = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (emailRaw && !EMAIL_RE.test(emailRaw)) {
+      res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address or leave it blank.' });
+      return;
+    }
+    if (emailRaw && Array.from(adminsById.values()).some((a) => a.id !== id && a.email?.toLowerCase() === emailRaw)) {
+      res.status(409).json({ error: 'EMAIL_EXISTS', message: 'Another admin already uses this email.' });
+      return;
+    }
+    record.email = emailRaw || null;
+  }
+  if (body.phone !== undefined) {
+    const phoneRaw = typeof body.phone === 'string' ? normalizePhone(body.phone) : '';
+    if (phoneRaw) {
+      const digits = phoneRaw.replace(/\D/g, '');
+      if (digits.length < 7) {
+        res.status(400).json({ error: 'INVALID_PHONE', message: 'Enter a valid phone number or leave it blank.' });
+        return;
+      }
+      if (Array.from(adminsById.values()).some((a) => a.id !== id && a.phone?.replace(/\D/g, '') === digits)) {
+        res.status(409).json({ error: 'PHONE_EXISTS', message: 'Another admin already uses this phone number.' });
+        return;
+      }
+    }
+    record.phone = phoneRaw || null;
+  }
+  if (body.permissions !== undefined) {
+    const nextPerms = sanitizePermissions(body.permissions);
+    if (nextPerms.length === 0) {
+      res.status(400).json({ error: 'PERMISSIONS_REQUIRED', message: 'Assign at least one permission.' });
+      return;
+    }
+    record.permissions = nextPerms;
+  }
+  if (body.isActive !== undefined) {
+    const nextActive = Boolean(body.isActive);
+    if (record.isActive && !nextActive) record.tokenVersion = Number(record.tokenVersion || 1) + 1;
+    record.isActive = nextActive;
+  }
+  record.updatedAt = new Date().toISOString();
+  appendAuditLog({
+    actorAdmin: actor,
+    action: 'admin.updated',
+    targetType: 'admin',
+    targetId: id,
+    targetLabel: record.username,
+    details: `Updated sub-admin ${record.username} (active: ${record.isActive}).`,
+  });
+  saveStore();
+  res.json({ ok: true, admin: sanitizeAdminRecord(record) });
+});
+
+app.delete('/api/admin/admins/:id', (req: Request, res: Response) => {
+  const actor = requireSuperAdmin(req, res);
+  if (!actor) return;
+  const id = String(req.params.id || '').trim();
+  if (!id || id === 'super_admin' || id === actor.id) {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'This admin account cannot be deleted.' });
+    return;
+  }
+  const existing = adminsById.get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'ADMIN_NOT_FOUND', message: 'Sub-admin not found.' });
+    return;
+  }
+  adminsById.delete(id);
+  appendAuditLog({
+    actorAdmin: actor,
+    action: 'admin.deleted',
+    targetType: 'admin',
+    targetId: id,
+    targetLabel: existing.username,
+    details: `Deleted sub-admin ${existing.username}.`,
+  });
+  saveStore();
+  res.json({ ok: true, deletedId: id });
+});
+
+app.post('/api/admin/admins/:id/reset-password', (req: Request, res: Response) => {
+  const actor = requireSuperAdmin(req, res);
+  if (!actor) return;
+  const id = String(req.params.id || '').trim();
+  if (!id || id === 'super_admin') {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'The Super Admin password is controlled via environment variables.' });
+    return;
+  }
+  const record = adminsById.get(id);
+  if (!record) {
+    res.status(404).json({ error: 'ADMIN_NOT_FOUND', message: 'Sub-admin not found.' });
+    return;
+  }
+  const plainPassword = generateRandomStrongPassword(14);
+  const { salt, hash } = hashPassword(plainPassword);
+  record.passwordSalt = salt;
+  record.passwordHash = hash;
+  record.tokenVersion = Number(record.tokenVersion || 1) + 1;
+  record.updatedAt = new Date().toISOString();
+  appendAuditLog({
+    actorAdmin: actor,
+    action: 'admin.password_reset',
+    targetType: 'admin',
+    targetId: id,
+    targetLabel: record.username,
+    details: `Reset password for sub-admin ${record.username} and revoked active sessions.`,
+  });
+  saveStore();
+  res.json({
+    ok: true,
+    admin: sanitizeAdminRecord(record),
+    credentials: { username: record.username, password: plainPassword },
+    notice: 'Save this new password now — it will not be shown again. All old sessions were revoked.',
+  });
+});
+
+app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
+  if (!requireSuperAdmin(req, res)) return;
+  const limitRaw = Number(req.query.limit || 200);
+  const limit = Number.isFinite(limitRaw) ? Math.max(10, Math.min(500, Math.floor(limitRaw))) : 200;
+  res.json({ logs: auditLogs.slice(0, limit) });
+});
+
+app.patch('/api/admin/members/:id', (req: Request, res: Response) => {
+  const admin = requireAdminPermission(req, res, 'users_manage');
+  if (!admin) return;
+  const id = String(req.params.id || '').trim();
+  const member = membersById.get(id);
+  if (!member) {
+    res.status(404).json({ error: 'MEMBER_NOT_FOUND', message: 'Member not found.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (typeof body.fullName === 'string' && body.fullName.trim().length >= 2) {
+    member.fullName = body.fullName.trim().slice(0, 100);
+  }
+  if (typeof body.phone === 'string') {
+    const cleaned = normalizePhone(body.phone);
+    if (cleaned.replace(/\D/g, '').length >= 7) member.phone = cleaned;
+  }
+  if (typeof body.email === 'string') {
+    const emailRaw = body.email.trim().toLowerCase();
+    if (!EMAIL_RE.test(emailRaw)) {
+      res.status(400).json({ error: 'INVALID_EMAIL', message: 'Enter a valid email address.' });
+      return;
+    }
+    const existingId = memberIdByEmail.get(emailRaw);
+    if (existingId && existingId !== id) {
+      res.status(409).json({ error: 'EMAIL_EXISTS', message: 'Another member already uses this email.' });
+      return;
+    }
+    memberIdByEmail.delete(member.email.toLowerCase());
+    member.email = emailRaw;
+    memberIdByEmail.set(emailRaw, id);
+  }
+  if (body.isActive !== undefined) {
+    const nextActive = Boolean(body.isActive);
+    if (member.isActive !== false && !nextActive) member.tokenVersion = Number(member.tokenVersion || 1) + 1;
+    member.isActive = nextActive;
+  }
+  if (body.resetVerification === true) {
+    member.status = 'pending';
+    member.activatedAt = null;
+  }
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'member.updated',
+    targetType: 'member',
+    targetId: id,
+    targetLabel: member.username || member.email,
+    details: `Updated member ${member.username || member.email}.`,
+  });
+  broadcastEvent('members:updated');
+  res.json({ ok: true, member: sanitizeMember(member) });
+});
+
+app.post('/api/admin/members/:id/reset-password', (req: Request, res: Response) => {
+  const admin = requireAdminPermission(req, res, 'password_reset');
+  if (!admin) return;
+  const id = String(req.params.id || '').trim();
+  const member = membersById.get(id);
+  if (!member) {
+    res.status(404).json({ error: 'MEMBER_NOT_FOUND', message: 'Member not found.' });
+    return;
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const provided = typeof body.newPassword === 'string' ? body.newPassword : '';
+  let plainPassword = '';
+  if (provided) {
+    if (provided.length < 6 || provided.length > 128) {
+      res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+    plainPassword = provided;
+  } else {
+    plainPassword = generateRandomStrongPassword(12);
+  }
+  const { salt, hash } = hashPassword(plainPassword);
+  member.passwordSalt = salt;
+  member.passwordHash = hash;
+  member.tokenVersion = Number(member.tokenVersion || 1) + 1;
+  member.passwordResetAt = new Date().toISOString();
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'member.password_reset',
+    targetType: 'member',
+    targetId: id,
+    targetLabel: member.username || member.email,
+    details: `Reset password for member ${member.username || member.email} and revoked existing sessions.`,
+  });
+  saveStore();
+  res.json({
+    ok: true,
+    memberId: member.id,
+    username: member.username,
+    email: member.email,
+    temporaryPassword: plainPassword,
+    notice: 'Share this temporary password securely with the user — it will not be shown again.',
+  });
 });
 
 // Unknown API routes return JSON 404

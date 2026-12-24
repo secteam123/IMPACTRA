@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { CustomJobSpec, PlanSpec, WithdrawalRecord } from '../types/impactra';
+import { API, isSafeWhatsAppUrl as isSafeWhatsAppHref } from '../config/routes';
+import type {
+  AdminPermission,
+  AdminProfile,
+  AuditLogEntry,
+  CustomJobSpec,
+  PlanSpec,
+  WhatsAppAccessMode,
+  WithdrawalRecord,
+} from '../types/impactra';
 
 interface AdminPageProps {
   adminToken: string | null;
@@ -10,7 +19,15 @@ interface AdminPageProps {
   onSetBusy: (busy: boolean) => void;
 }
 
-type AdminTab = 'overview' | 'members' | 'receipts' | 'withdrawals' | 'jobs' | 'plans';
+type AdminTab =
+  | 'overview'
+  | 'members'
+  | 'receipts'
+  | 'withdrawals'
+  | 'jobs'
+  | 'plans'
+  | 'admins'
+  | 'audit';
 
 interface AdminReceiptItem {
   id: string;
@@ -43,17 +60,21 @@ interface AdminMemberItem {
   plan: string;
   planName: string;
   status: 'pending' | 'active';
+  isActive?: boolean;
   walletBalance: number;
   totalEarned: number;
   receiptsCount: number;
   createdAt: string;
   activatedAt: string | null;
+  passportResetAt?: string | null;
 }
 
 interface AdminOverview {
+  admin?: AdminProfile;
   paystackMode?: 'live' | 'test' | 'unconfigured';
   whatsappGroupUrl: string | null;
   whatsappSource: 'admin' | 'env' | 'none';
+  whatsappAccessMode?: WhatsAppAccessMode;
   envWhatsappConfigured: boolean;
   minWithdrawalNaira: number;
   stats: {
@@ -64,31 +85,43 @@ interface AdminOverview {
     pendingWithdrawals: number;
     totalJobs: number;
     totalPlans: number;
+    totalSubAdmins?: number;
   };
 }
 
-const WHATSAPP_HOSTS = new Set([
-  'chat.whatsapp.com',
-  'wa.me',
-  'api.whatsapp.com',
-  'whatsapp.com',
-  'www.whatsapp.com',
-]);
+const PERMISSION_META: Array<{ id: AdminPermission; label: string; desc: string }> = [
+  { id: 'password_reset', label: 'Password Reset', desc: 'Generate one-time temp passwords for users' },
+  { id: 'receipts', label: 'Receipts', desc: 'View, approve, and reject payment receipts' },
+  { id: 'tasks', label: 'Tasks & Jobs', desc: 'Create, edit, and delete user tasks' },
+  { id: 'users_view', label: 'View Users', desc: 'View registered users and payment status' },
+  { id: 'users_manage', label: 'Manage Users', desc: 'Edit profiles, suspend/activate, reset verification' },
+  { id: 'withdrawals', label: 'Withdrawals', desc: 'View, approve, or reject withdrawal requests' },
+  { id: 'settings', label: 'Settings', desc: 'Update WhatsApp link, payout rules, and plans' },
+];
 
-function isSafeWhatsAppHref(raw: string | null): raw is string {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' && WHATSAPP_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
+const ROLE_OPTIONS: Array<{ id: string; name: string; perms: AdminPermission[] }> = [
+  { id: 'receipt_officer', name: 'Receipt Officer', perms: ['receipts', 'users_view'] },
+  { id: 'task_manager', name: 'Task Manager', perms: ['tasks', 'users_view'] },
+  { id: 'support_agent', name: 'Support Agent', perms: ['password_reset', 'users_view'] },
+  { id: 'payout_officer', name: 'Payout Officer', perms: ['withdrawals', 'users_view'] },
+  {
+    id: 'full_ops',
+    name: 'Full Ops',
+    perms: ['password_reset', 'receipts', 'tasks', 'users_view', 'users_manage', 'withdrawals'],
+  },
+];
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function hasPerm(admin: AdminProfile | null, perm: AdminPermission | AdminPermission[]): boolean {
+  if (!admin) return false;
+  if (admin.role === 'super_admin') return true;
+  if (Array.isArray(perm)) return perm.some((p) => admin.permissions.includes(p));
+  return admin.permissions.includes(perm);
 }
 
 export function AdminPage({
@@ -102,6 +135,8 @@ export function AdminPage({
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [configured, setConfigured] = useState(true);
   const [envOverride, setEnvOverride] = useState(false);
+  const [currentAdmin, setCurrentAdmin] = useState<AdminProfile | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   // First-run setup form
   const [username, setUsername] = useState('');
@@ -114,6 +149,7 @@ export function AdminPage({
   // Overview + settings
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [groupLinkInput, setGroupLinkInput] = useState('');
+  const [groupAccessMode, setGroupAccessMode] = useState<WhatsAppAccessMode>('paid_only');
   const [savingLink, setSavingLink] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -130,6 +166,17 @@ export function AdminPage({
   const [creditAmountInput, setCreditAmountInput] = useState('');
   const [creditCommentInput, setCreditCommentInput] = useState('');
   const [savingCredit, setSavingCredit] = useState(false);
+
+  const [editMemberModal, setEditMemberModal] = useState<AdminMemberItem | null>(null);
+  const [editMemberName, setEditMemberName] = useState('');
+  const [editMemberEmail, setEditMemberEmail] = useState('');
+  const [editMemberPhone, setEditMemberPhone] = useState('');
+  const [editMemberPlan, setEditMemberPlan] = useState('tycoon');
+  const [editMemberStatus, setEditMemberStatus] = useState<'pending' | 'active'>('pending');
+  const [editMemberActive, setEditMemberActive] = useState(true);
+  const [editMemberResetPassport, setEditMemberResetPassport] = useState(false);
+  const [savingMemberEdit, setSavingMemberEdit] = useState(false);
+  const [memberTempCreds, setMemberTempCreds] = useState<{ username: string; password: string; notice: string } | null>(null);
 
   // Withdrawals
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
@@ -169,23 +216,85 @@ export function AdminPage({
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewFeedback, setReviewFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  // Sub-Admin Management (Super Admin only)
+  const [subAdmins, setSubAdmins] = useState<AdminProfile[]>([]);
+  const [newAdminUsername, setNewAdminUsername] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminPassword, setNewAdminPassword] = useState('');
+  const [showNewAdminPassword, setShowNewAdminPassword] = useState(false);
+  const [newAdminRole, setNewAdminRole] = useState('receipt_officer');
+  const [creatingAdmin, setCreatingAdmin] = useState(false);
+  const [adminFeedback, setAdminFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [revealedCreds, setRevealedCreds] = useState<{
+    title: string;
+    username: string;
+    password: string;
+    notice: string;
+  } | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  const [editAdminTarget, setEditAdminTarget] = useState<AdminProfile | null>(null);
+  const [editAdminLabel, setEditAdminLabel] = useState('');
+  const [editAdminEmail, setEditAdminEmail] = useState('');
+  const [editAdminPhone, setEditAdminPhone] = useState('');
+  const [editAdminPerms, setEditAdminPerms] = useState<AdminPermission[]>([]);
+  const [editAdminActive, setEditAdminActive] = useState(true);
+  const [savingAdminEdit, setSavingAdminEdit] = useState(false);
+
+  // Audit logs (Super Admin only)
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+
+  const buildAdminHeaders = useCallback(
+    (token: string | null, includeJson = false): Record<string, string> => {
+      const h: Record<string, string> = {};
+      if (includeJson) h['Content-Type'] = 'application/json';
+      if (token && token !== 'cookie') h.Authorization = `Bearer ${token}`;
+      return h;
+    },
+    [],
+  );
+
+  const copyText = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(label);
+      window.setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      // Ignore clipboard permission failure
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     setLoadingStatus(true);
-    fetch('/api/admin/status', {
-      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+    setStatusError(null);
+    fetch(API.adminStatus, {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
     })
-      .then((res) => res.json())
-      .then((data: { configured?: boolean; envOverride?: boolean; authenticated?: boolean }) => {
+      .then(async (res) => {
+        const data = (await res.json()) as {
+          configured?: boolean;
+          envOverride?: boolean;
+          authenticated?: boolean;
+          admin?: AdminProfile | null;
+          message?: string;
+        };
         if (cancelled) return;
+        if (res.status === 500) {
+          setStatusError(data.message || 'Server misconfigured: JWT_SECRET is missing or shorter than 32 characters.');
+        }
         const isCfg = Boolean(data.configured);
         setConfigured(isCfg);
         setEnvOverride(Boolean(data.envOverride));
-        if (adminToken && data.authenticated === false) {
-          onAdminTokenChange(null);
-          if (isCfg) onRedirectLogin();
-        } else if (!adminToken && isCfg) {
-          onRedirectLogin();
+        if (data.authenticated) {
+          setCurrentAdmin(data.admin ?? null);
+          if (!adminToken) onAdminTokenChange('cookie');
+        } else {
+          setCurrentAdmin(null);
+          if (adminToken) onAdminTokenChange(null);
+          if (isCfg && res.status !== 500) onRedirectLogin();
         }
       })
       .catch(() => {})
@@ -195,69 +304,181 @@ export function AdminPage({
     return () => {
       cancelled = true;
     };
-  }, [adminToken]);
+  }, [adminToken, buildAdminHeaders, onAdminTokenChange, onRedirectLogin]);
 
   const loadAdminData = useCallback(
     async (token: string) => {
       try {
-        const headers = { Authorization: `Bearer ${token}` };
-        const [ovRes, mRes, wRes, jRes, pRes, rRes] = await Promise.all([
-          fetch('/api/admin/overview', { headers }),
-          fetch('/api/admin/members', { headers }),
-          fetch('/api/admin/withdrawals', { headers }),
-          fetch('/api/admin/jobs', { headers }),
-          fetch('/api/admin/plans', { headers }),
-          fetch('/api/admin/receipts', { headers }),
-        ]);
-
+        const headers = buildAdminHeaders(token);
+        const ovRes = await fetch(API.adminOverview, { credentials: 'include', cache: 'no-store', headers });
         if (ovRes.status === 401) {
+          setCurrentAdmin(null);
           onAdminTokenChange(null);
           return;
         }
+        if (!ovRes.ok) return;
 
-        if (ovRes.ok) {
-          const data = (await ovRes.json()) as AdminOverview;
-          setOverview(data);
-          setGroupLinkInput(data.whatsappGroupUrl || '');
-          setMinWithdrawInput(String(data.minWithdrawalNaira || 25000));
+        const ovData = (await ovRes.json()) as AdminOverview;
+        setOverview(ovData);
+        const adm = ovData.admin ?? null;
+        if (adm) setCurrentAdmin(adm);
+        if (hasPerm(adm, 'settings')) {
+          setGroupLinkInput(ovData.whatsappGroupUrl || '');
+          setGroupAccessMode(ovData.whatsappAccessMode || 'paid_only');
+          setMinWithdrawInput(String(ovData.minWithdrawalNaira || 25000));
         }
-        if (mRes.ok) {
-          const data = (await mRes.json()) as { members?: AdminMemberItem[] };
-          setMembers(Array.isArray(data.members) ? data.members : []);
+
+        const tasks: Array<Promise<void>> = [];
+
+        if (hasPerm(adm, ['users_view', 'users_manage', 'password_reset'])) {
+          tasks.push(
+            fetch(API.adminMembers, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { members?: AdminMemberItem[] };
+                  setMembers(Array.isArray(d.members) ? d.members : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setMembers([]);
         }
-        if (wRes.ok) {
-          const data = (await wRes.json()) as { withdrawals?: WithdrawalRecord[] };
-          setWithdrawals(Array.isArray(data.withdrawals) ? data.withdrawals : []);
+
+        if (hasPerm(adm, 'withdrawals')) {
+          tasks.push(
+            fetch(API.adminWithdrawals, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { withdrawals?: WithdrawalRecord[] };
+                  setWithdrawals(Array.isArray(d.withdrawals) ? d.withdrawals : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setWithdrawals([]);
         }
-        if (jRes.ok) {
-          const data = (await jRes.json()) as { jobs?: CustomJobSpec[] };
-          setJobs(Array.isArray(data.jobs) ? data.jobs : []);
+
+        if (hasPerm(adm, 'tasks')) {
+          tasks.push(
+            fetch(API.adminJobs, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { jobs?: CustomJobSpec[] };
+                  setJobs(Array.isArray(d.jobs) ? d.jobs : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setJobs([]);
         }
-        if (pRes.ok) {
-          const data = (await pRes.json()) as { plans?: PlanSpec[] };
-          setPlans(Array.isArray(data.plans) ? data.plans : []);
+
+        if (hasPerm(adm, 'settings')) {
+          tasks.push(
+            fetch(API.adminPlans, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { plans?: PlanSpec[] };
+                  setPlans(Array.isArray(d.plans) ? d.plans : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setPlans([]);
         }
-        if (rRes.ok) {
-          const data = (await rRes.json()) as { receipts?: AdminReceiptItem[] };
-          setReceipts(Array.isArray(data.receipts) ? data.receipts : []);
+
+        if (hasPerm(adm, 'receipts')) {
+          tasks.push(
+            fetch(API.adminReceipts, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { receipts?: AdminReceiptItem[] };
+                  setReceipts(Array.isArray(d.receipts) ? d.receipts : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setReceipts([]);
         }
+
+        if (adm?.role === 'super_admin') {
+          tasks.push(
+            fetch(API.adminAdmins, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { admins?: AdminProfile[] };
+                  setSubAdmins(Array.isArray(d.admins) ? d.admins : []);
+                }
+              })
+              .catch(() => {}),
+          );
+          tasks.push(
+            fetch(API.adminAuditLogs, { credentials: 'include', cache: 'no-store', headers })
+              .then(async (r) => {
+                if (r.ok) {
+                  const d = (await r.json()) as { logs?: AuditLogEntry[] };
+                  setAuditLogs(Array.isArray(d.logs) ? d.logs : []);
+                }
+              })
+              .catch(() => {}),
+          );
+        } else {
+          setSubAdmins([]);
+          setAuditLogs([]);
+        }
+
+        await Promise.all(tasks);
       } catch {
         // Ignore transient network error
       }
     },
-    [onAdminTokenChange],
+    [buildAdminHeaders, onAdminTokenChange],
   );
 
   useEffect(() => {
-    if (adminToken) {
-      loadAdminData(adminToken);
-    }
+    if (!adminToken) return;
+    loadAdminData(adminToken);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadAdminData(adminToken);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [adminToken, loadAdminData]);
 
-  // Real-time Server-Sent Events subscription so Admin Dashboard updates live without refresh
+  // Compute permitted tabs dynamically
+  const visibleTabs: Array<{ id: AdminTab; label: string }> = [];
+  if (hasPerm(currentAdmin, 'settings')) visibleTabs.push({ id: 'overview', label: 'Settings & WhatsApp' });
+  if (hasPerm(currentAdmin, ['users_view', 'users_manage', 'password_reset'])) {
+    visibleTabs.push({ id: 'members', label: `Members (${members.length})` });
+  }
+  if (hasPerm(currentAdmin, 'receipts')) {
+    visibleTabs.push({ id: 'receipts', label: `Deposits & Receipts (${receipts.length})` });
+  }
+  if (hasPerm(currentAdmin, 'withdrawals')) {
+    visibleTabs.push({ id: 'withdrawals', label: `Withdrawals (${overview?.stats.pendingWithdrawals ?? 0})` });
+  }
+  if (hasPerm(currentAdmin, 'tasks')) visibleTabs.push({ id: 'jobs', label: 'Post Jobs' });
+  if (hasPerm(currentAdmin, 'settings')) visibleTabs.push({ id: 'plans', label: 'Plans' });
+  if (currentAdmin?.role === 'super_admin') {
+    visibleTabs.push({ id: 'admins', label: `Manage Admins (${subAdmins.length})` });
+    visibleTabs.push({ id: 'audit', label: 'Audit Log' });
+  }
+
+  useEffect(() => {
+    if (visibleTabs.length > 0 && !visibleTabs.some((t) => t.id === tab)) {
+      setTab(visibleTabs[0].id);
+    }
+  }, [currentAdmin, tab, visibleTabs.length]);
+
   useEffect(() => {
     if (!adminToken) return;
-    const es = new EventSource('/api/events');
+    const es = new EventSource(API.events);
     es.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as { type?: string };
@@ -306,12 +527,14 @@ export function AdminPage({
     setSubmittingAuth(true);
     onSetBusy(true);
     try {
-      const res = await fetch('/api/admin/claim', {
+      const res = await fetch(API.adminClaim, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanedUser, password }),
       });
-      const data = (await res.json()) as { token?: string; message?: string };
+      const data = (await res.json()) as { token?: string; admin?: AdminProfile; message?: string };
       if (!res.ok || !data.token) {
         setAuthError(data.message || 'Could not save account.');
         return;
@@ -320,6 +543,7 @@ export function AdminPage({
       setPassword('');
       setConfirmPassword('');
       setConfigured(true);
+      if (data.admin) setCurrentAdmin(data.admin);
       onAdminTokenChange(data.token);
     } catch {
       setAuthError('Network error. Please try again.');
@@ -337,21 +561,21 @@ export function AdminPage({
     onSetBusy(true);
 
     try {
-      const res = await fetch('/api/admin/whatsapp-group', {
+      const res = await fetch(API.adminWhatsappGroup, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({ url: groupLinkInput.trim() }),
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
+        body: JSON.stringify({ url: groupLinkInput.trim(), accessMode: groupAccessMode }),
       });
       const data = (await res.json()) as {
         whatsappGroupUrl?: string | null;
         whatsappSource?: 'admin' | 'env' | 'none';
+        whatsappAccessMode?: WhatsAppAccessMode;
         message?: string;
       };
       if (!res.ok) {
-        setLinkFeedback({ kind: 'err', text: data.message || 'Could not save WhatsApp group link.' });
+        setLinkFeedback({ kind: 'err', text: data.message || 'Could not save WhatsApp group settings.' });
         return;
       }
       setOverview((prev) =>
@@ -360,13 +584,15 @@ export function AdminPage({
               ...prev,
               whatsappGroupUrl: data.whatsappGroupUrl ?? null,
               whatsappSource: data.whatsappSource ?? 'none',
+              whatsappAccessMode: data.whatsappAccessMode ?? groupAccessMode,
             }
           : prev,
       );
       setGroupLinkInput(data.whatsappGroupUrl || '');
-      setLinkFeedback({ kind: 'ok', text: 'WhatsApp group link saved.' });
+      setLinkFeedback({ kind: 'ok', text: 'WhatsApp group settings updated live!' });
+      loadAdminData(adminToken);
     } catch {
-      setLinkFeedback({ kind: 'err', text: 'Network error while saving link.' });
+      setLinkFeedback({ kind: 'err', text: 'Network error while saving settings.' });
     } finally {
       setSavingLink(false);
       onSetBusy(false);
@@ -381,12 +607,11 @@ export function AdminPage({
     onSetBusy(true);
 
     try {
-      const res = await fetch('/api/admin/settings', {
+      const res = await fetch(API.adminSettings, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
         body: JSON.stringify({ minWithdrawalNaira: Number(minWithdrawInput) }),
       });
       const data = (await res.json()) as { minWithdrawalNaira?: number; message?: string };
@@ -394,13 +619,12 @@ export function AdminPage({
         setMinFeedback({ kind: 'err', text: data.message || 'Could not update minimum withdrawal.' });
         return;
       }
-      setOverview((prev) =>
-        prev ? { ...prev, minWithdrawalNaira: data.minWithdrawalNaira! } : prev,
-      );
+      setOverview((prev) => (prev ? { ...prev, minWithdrawalNaira: data.minWithdrawalNaira! } : prev));
       setMinFeedback({
         kind: 'ok',
         text: `Minimum withdrawal updated live to ₦${data.minWithdrawalNaira.toLocaleString()}.`,
       });
+      loadAdminData(adminToken);
     } catch {
       setMinFeedback({ kind: 'err', text: 'Network error while saving.' });
     } finally {
@@ -408,7 +632,6 @@ export function AdminPage({
       onSetBusy(false);
     }
   };
-
 
   const handleOpenCreditModal = (member: AdminMemberItem) => {
     setCreditModalMember(member);
@@ -424,12 +647,11 @@ export function AdminPage({
     setSavingCredit(true);
     onSetBusy(true);
     try {
-      const res = await fetch(`/api/admin/members/${encodeURIComponent(creditModalMember.id)}/credit`, {
+      const res = await fetch(API.adminMemberCredit(creditModalMember.id), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
         body: JSON.stringify({
           mode: creditMode,
           amountNaira: Number(creditAmountInput),
@@ -455,6 +677,85 @@ export function AdminPage({
     }
   };
 
+  const handleOpenEditMember = (m: AdminMemberItem) => {
+    setEditMemberModal(m);
+    setEditMemberName(m.fullName);
+    setEditMemberEmail(m.email);
+    setEditMemberPhone(m.phone);
+    setEditMemberPlan(m.plan);
+    setEditMemberStatus(m.status);
+    setEditMemberActive(m.isActive !== false);
+    setEditMemberResetPassport(false);
+    setMemberFeedback(null);
+  };
+
+  const handleSaveEditMember = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !editMemberModal) return;
+    setSavingMemberEdit(true);
+    onSetBusy(true);
+    try {
+      const res = await fetch(API.adminMemberItem(editMemberModal.id), {
+        method: 'PATCH',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
+        body: JSON.stringify({
+          fullName: editMemberName.trim(),
+          email: editMemberEmail.trim(),
+          phone: editMemberPhone.trim(),
+          plan: editMemberPlan,
+          status: editMemberStatus,
+          isActive: editMemberActive,
+          resetVerification: editMemberResetPassport,
+        }),
+      });
+      const data = (await res.json()) as { message?: string };
+      if (!res.ok) {
+        setMemberFeedback({ kind: 'err', text: data.message || 'Could not update member.' });
+        return;
+      }
+      setMemberFeedback({ kind: 'ok', text: `Updated ${editMemberName}'s profile.` });
+      setEditMemberModal(null);
+      loadAdminData(adminToken);
+    } catch {
+      setMemberFeedback({ kind: 'err', text: 'Network error updating member.' });
+    } finally {
+      setSavingMemberEdit(false);
+      onSetBusy(false);
+    }
+  };
+
+  const handleResetMemberPassword = async (m: AdminMemberItem) => {
+    if (!adminToken) return;
+    setMemberFeedback(null);
+    try {
+      const res = await fetch(API.adminMemberResetPassword(m.id), {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
+      });
+      const data = (await res.json()) as {
+        username?: string;
+        temporaryPassword?: string;
+        notice?: string;
+        message?: string;
+      };
+      if (!res.ok || !data.temporaryPassword) {
+        setMemberFeedback({ kind: 'err', text: data.message || 'Could not reset member password.' });
+        return;
+      }
+      setMemberTempCreds({
+        username: data.username || m.username,
+        password: data.temporaryPassword,
+        notice: data.notice || 'Share this temporary password securely — it will not be shown again.',
+      });
+      loadAdminData(adminToken);
+    } catch {
+      setMemberFeedback({ kind: 'err', text: 'Network error resetting password.' });
+    }
+  };
 
   const handleApproveWithdrawal = async (w: WithdrawalRecord) => {
     if (!adminToken || actingWithdrawalId) return;
@@ -462,9 +763,11 @@ export function AdminPage({
     setActingWithdrawalId(w.id);
     onSetBusy(true);
     try {
-      const res = await fetch(`/api/admin/withdrawals/${encodeURIComponent(w.id)}/approve`, {
+      const res = await fetch(API.adminWithdrawalApprove(w.id), {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
       });
       const data = (await res.json()) as { withdrawal?: WithdrawalRecord; message?: string };
       if (!res.ok || !data.withdrawal) {
@@ -493,9 +796,11 @@ export function AdminPage({
     setActingWithdrawalId(w.id);
     onSetBusy(true);
     try {
-      const res = await fetch(`/api/admin/withdrawals/${encodeURIComponent(w.id)}/reject`, {
+      const res = await fetch(API.adminWithdrawalReject(w.id), {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
       });
       const data = (await res.json()) as { message?: string };
       if (!res.ok) {
@@ -522,12 +827,11 @@ export function AdminPage({
     setSavingJob(true);
     onSetBusy(true);
     try {
-      const res = await fetch('/api/admin/jobs', {
+      const res = await fetch(API.adminJobs, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
         body: JSON.stringify({
           title: jobTitle,
           description: jobDesc,
@@ -546,6 +850,7 @@ export function AdminPage({
       setJobDesc('');
       if (Array.isArray(data.jobs)) setJobs(data.jobs);
       setJobFeedback({ kind: 'ok', text: 'Job posted live to member Job Space!' });
+      loadAdminData(adminToken);
     } catch {
       setJobFeedback({ kind: 'err', text: 'Network error.' });
     } finally {
@@ -556,13 +861,16 @@ export function AdminPage({
 
   const handleDeleteJob = async (id: string) => {
     if (!adminToken) return;
-    const res = await fetch(`/api/admin/jobs/${encodeURIComponent(id)}`, {
+    const res = await fetch(API.adminJobDelete(id), {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${adminToken}` },
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
     });
     if (res.ok) {
       const data = (await res.json()) as { jobs?: CustomJobSpec[] };
       if (Array.isArray(data.jobs)) setJobs(data.jobs);
+      loadAdminData(adminToken);
     }
   };
 
@@ -573,12 +881,11 @@ export function AdminPage({
     setSavingPlan(true);
     onSetBusy(true);
     try {
-      const res = await fetch('/api/admin/plans', {
+      const res = await fetch(API.adminPlans, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
         body: JSON.stringify({
           name: planName,
           amountNaira: Number(planPrice),
@@ -596,6 +903,7 @@ export function AdminPage({
       setPlanName('');
       if (Array.isArray(data.plans)) setPlans(data.plans);
       setPlanFeedback({ kind: 'ok', text: 'Plan added! Magnate and Tycoon remain as default plans.' });
+      loadAdminData(adminToken);
     } catch {
       setPlanFeedback({ kind: 'err', text: 'Network error.' });
     } finally {
@@ -606,13 +914,16 @@ export function AdminPage({
 
   const handleDeletePlan = async (id: string) => {
     if (!adminToken) return;
-    const res = await fetch(`/api/admin/plans/${encodeURIComponent(id)}`, {
+    const res = await fetch(API.adminPlanDelete(id), {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${adminToken}` },
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
     });
     if (res.ok) {
       const data = (await res.json()) as { plans?: PlanSpec[] };
       if (Array.isArray(data.plans)) setPlans(data.plans);
+      loadAdminData(adminToken);
     }
   };
 
@@ -630,8 +941,10 @@ export function AdminPage({
     });
 
     try {
-      const res = await fetch(`/api/admin/receipts/${encodeURIComponent(item.id)}/file`, {
-        headers: { Authorization: `Bearer ${adminToken}` },
+      const res = await fetch(API.adminReceiptFile(item.id), {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
       });
       if (!res.ok) {
         setPreviewBlobUrl(null);
@@ -650,12 +963,11 @@ export function AdminPage({
     setSubmittingReview(true);
     onSetBusy(true);
     try {
-      const res = await fetch(`/api/admin/receipts/${encodeURIComponent(previewItem.id)}/review`, {
+      const res = await fetch(API.adminReceiptReview(previewItem.id), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
         body: JSON.stringify({
           action,
           creditAmount: reviewCreditInput.trim() === '' ? 0 : Number(reviewCreditInput),
@@ -722,18 +1034,191 @@ export function AdminPage({
     });
   };
 
+  // Sub-Admin CRUD handlers
+  const togglePerm = (list: AdminPermission[], perm: AdminPermission): AdminPermission[] =>
+    list.includes(perm) ? list.filter((p) => p !== perm) : [...list, perm];
+
+  const handleCreateSubAdmin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setAdminFeedback(null);
+
+    const username = newAdminUsername.trim().toLowerCase();
+    const email = newAdminEmail.trim().toLowerCase();
+    const password = newAdminPassword;
+    const roleSpec = ROLE_OPTIONS.find((r) => r.id === newAdminRole);
+
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      setAdminFeedback({
+        kind: 'err',
+        text: 'Username must be 3–32 characters (letters, numbers, dots, underscores, or hyphens).',
+      });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAdminFeedback({ kind: 'err', text: 'Enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      setAdminFeedback({ kind: 'err', text: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (!roleSpec) {
+      setAdminFeedback({ kind: 'err', text: 'Select a role.' });
+      return;
+    }
+
+    setCreatingAdmin(true);
+    onSetBusy(true);
+    try {
+      const res = await fetch(API.adminAdmins, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
+        body: JSON.stringify({
+          username,
+          email,
+          password,
+          role: roleSpec.id,
+        }),
+      });
+      const data = (await res.json()) as {
+        admin?: AdminProfile;
+        message?: string;
+      };
+      if (!res.ok || !data.admin) {
+        setAdminFeedback({ kind: 'err', text: data.message || 'Could not create sub-admin.' });
+        return;
+      }
+      setNewAdminUsername('');
+      setNewAdminEmail('');
+      setNewAdminPassword('');
+      setShowNewAdminPassword(false);
+      setNewAdminRole('receipt_officer');
+      setAdminFeedback({
+        kind: 'ok',
+        text: `Created ${roleSpec.name} account "${data.admin.username}" (${email}).`,
+      });
+      loadAdminData(adminToken);
+    } catch {
+      setAdminFeedback({ kind: 'err', text: 'Network error creating admin.' });
+    } finally {
+      setCreatingAdmin(false);
+      onSetBusy(false);
+    }
+  };
+
+  const handleOpenEditAdmin = (adm: AdminProfile) => {
+    setEditAdminTarget(adm);
+    setEditAdminLabel(adm.label || '');
+    setEditAdminEmail(adm.email || '');
+    setEditAdminPhone(adm.phone || '');
+    setEditAdminPerms([...adm.permissions]);
+    setEditAdminActive(adm.isActive !== false);
+    setAdminFeedback(null);
+  };
+
+  const handleSaveEditAdmin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !editAdminTarget) return;
+    setSavingAdminEdit(true);
+    onSetBusy(true);
+    try {
+      const res = await fetch(API.adminAdminItem(editAdminTarget.id), {
+        method: 'PATCH',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
+        body: JSON.stringify({
+          label: editAdminLabel.trim(),
+          email: editAdminEmail.trim(),
+          phone: editAdminPhone.trim(),
+          permissions: editAdminPerms,
+          isActive: editAdminActive,
+        }),
+      });
+      const data = (await res.json()) as { message?: string };
+      if (!res.ok) {
+        setAdminFeedback({ kind: 'err', text: data.message || 'Could not update sub-admin.' });
+        return;
+      }
+      setAdminFeedback({ kind: 'ok', text: `Updated sub-admin ${editAdminTarget.username}.` });
+      setEditAdminTarget(null);
+      loadAdminData(adminToken);
+    } catch {
+      setAdminFeedback({ kind: 'err', text: 'Network error updating sub-admin.' });
+    } finally {
+      setSavingAdminEdit(false);
+      onSetBusy(false);
+    }
+  };
+
+  const handleResetSubAdminPassword = async (adm: AdminProfile) => {
+    if (!adminToken) return;
+    setAdminFeedback(null);
+    try {
+      const res = await fetch(API.adminAdminResetPassword(adm.id), {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
+      });
+      const data = (await res.json()) as {
+        credentials?: { username: string; password: string };
+        notice?: string;
+        message?: string;
+      };
+      if (!res.ok || !data.credentials) {
+        setAdminFeedback({ kind: 'err', text: data.message || 'Could not reset admin password.' });
+        return;
+      }
+      setRevealedCreds({
+        title: `Password Reset · ${adm.username}`,
+        username: data.credentials.username,
+        password: data.credentials.password,
+        notice: data.notice || 'Save these credentials now — previous sessions have been logged out.',
+      });
+      loadAdminData(adminToken);
+    } catch {
+      setAdminFeedback({ kind: 'err', text: 'Network error resetting password.' });
+    }
+  };
+
+  const handleDeleteSubAdmin = async (adm: AdminProfile) => {
+    if (!adminToken) return;
+    const res = await fetch(API.adminAdminItem(adm.id), {
+      method: 'DELETE',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
+    });
+    const data = (await res.json()) as { message?: string };
+    if (!res.ok) {
+      setAdminFeedback({ kind: 'err', text: data.message || 'Could not delete sub-admin.' });
+      return;
+    }
+    setAdminFeedback({ kind: 'ok', text: `Deleted sub-admin ${adm.username}.` });
+    loadAdminData(adminToken);
+  };
+
   const handleLogout = async () => {
     if (adminToken) {
-      fetch('/api/admin/logout', {
+      fetch(API.adminLogout, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
       }).catch(() => {});
     }
     onAdminTokenChange(null);
+    setCurrentAdmin(null);
     setOverview(null);
     setMembers([]);
     setReceipts([]);
     setWithdrawals([]);
+    setSubAdmins([]);
+    setAuditLogs([]);
   };
 
   const filteredMembers = members.filter((m) => {
@@ -752,41 +1237,21 @@ export function AdminPage({
 
   return (
     <div className="relative min-h-screen overflow-hidden bg-background text-foreground">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed -bottom-36 -left-32 size-[26rem] rounded-full bg-[#f6ae1b]/25"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed -right-28 top-[30%] size-[18rem] rounded-full bg-[#1ea83f]/20"
-      />
+      <div aria-hidden="true" className="pointer-events-none fixed -bottom-36 -left-32 size-[26rem] rounded-full bg-[#f6ae1b]/25" />
+      <div aria-hidden="true" className="pointer-events-none fixed -right-28 top-[30%] size-[18rem] rounded-full bg-[#1ea83f]/20" />
 
       <header className="relative z-10 mx-auto flex h-20 max-w-6xl items-center justify-between px-5 sm:px-8">
         <button type="button" onClick={onBackHome} className="cursor-pointer shrink-0">
-          <img
-            alt="Impactra"
-            src="/images/logo-header.png"
-            width={374}
-            height={91}
-            className="h-9 w-auto sm:h-11"
-          />
+          <img alt="Impactra" src="/images/logo-header.png" width={374} height={91} className="h-9 w-auto sm:h-11" />
         </button>
 
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBackHome}
-            className="inline-flex cursor-pointer items-center gap-2 text-sm font-semibold text-primary hover:text-flame"
-          >
+          <button type="button" onClick={onBackHome} className="inline-flex cursor-pointer items-center gap-2 text-sm font-semibold text-primary hover:text-flame">
             <span aria-hidden="true">←</span>
             <span>Home</span>
           </button>
           {adminToken && (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="cursor-pointer rounded-xl border-2 border-primary bg-white px-4 py-2 text-xs font-bold text-primary hover:bg-[#fff3cf]"
-            >
+            <button type="button" onClick={handleLogout} className="cursor-pointer rounded-xl border-2 border-primary bg-white px-4 py-2 text-xs font-bold text-primary hover:bg-[#fff3cf]">
               Log out
             </button>
           )}
@@ -797,6 +1262,14 @@ export function AdminPage({
         {loadingStatus ? (
           <div className="mx-auto max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-8 text-center shadow-[5px_5px_0_0_var(--primary)]">
             <p className="text-sm font-bold text-primary">Loading...</p>
+          </div>
+        ) : statusError ? (
+          <div className="mx-auto max-w-lg rounded-[1.85rem] border-2 border-flame bg-white p-8 text-center shadow-[5px_5px_0_0_var(--flame)]">
+            <h1 className="font-display text-2xl font-black text-flame">Server Configuration Needed</h1>
+            <p className="mt-2 text-sm text-primary">{statusError}</p>
+            <p className="mt-3 text-xs text-muted-foreground">
+              Set a strong random <code className="font-mono font-bold">JWT_SECRET</code> (32+ characters) in your server / Vercel Environment Variables and redeploy.
+            </p>
           </div>
         ) : !adminToken && !configured ? (
           <div className="mx-auto max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-7 shadow-[5px_5px_0_0_var(--primary)] sm:p-9">
@@ -842,24 +1315,23 @@ export function AdminPage({
             {/* Hero Stats Banner */}
             <section className="royal-surface rounded-[2rem] p-6 sm:p-8">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-bold uppercase tracking-widest text-sun">Impactra Admin</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-bold uppercase tracking-widest text-sun">Impactra Admin</p>
+                  {currentAdmin && (
+                    <span className="rounded-full bg-white/15 px-3 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white">
+                      {currentAdmin.role === 'super_admin' ? 'Super Admin' : `Sub-Admin · ${currentAdmin.username}`}
+                    </span>
+                  )}
+                </div>
                 {overview?.paystackMode === 'live' ? (
-                  <span className="rounded-full bg-leaf px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">
-                    Paystack Live
-                  </span>
+                  <span className="rounded-full bg-leaf px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Paystack Live</span>
                 ) : overview?.paystackMode === 'test' ? (
-                  <span className="rounded-full bg-sun px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-primary">
-                    Paystack Test Key
-                  </span>
+                  <span className="rounded-full bg-sun px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-primary">Paystack Test Key</span>
                 ) : (
-                  <span className="rounded-full bg-flame px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">
-                    Paystack Key Missing
-                  </span>
+                  <span className="rounded-full bg-flame px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Paystack Key Missing</span>
                 )}
               </div>
-              <h1 className="mt-1 font-display text-3xl font-black text-white sm:text-4xl">
-                Control Center
-              </h1>
+              <h1 className="mt-1 font-display text-3xl font-black text-white sm:text-4xl">Control Center</h1>
               <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-5">
                 <div className="rounded-xl bg-white/10 px-4 py-3">
                   <p className="text-[11px] text-footer-foreground">Active Members</p>
@@ -875,29 +1347,18 @@ export function AdminPage({
                 </div>
                 <div className="rounded-xl bg-white/10 px-4 py-3">
                   <p className="text-[11px] text-footer-foreground">Jobs</p>
-                  <p className="font-display text-2xl font-black text-white tabular-nums">{overview?.stats.totalJobs ?? 2}</p>
+                  <p className="font-display text-2xl font-black text-white tabular-nums">{overview?.stats.totalJobs ?? 0}</p>
                 </div>
                 <div className="rounded-xl bg-white/10 px-4 py-3">
                   <p className="text-[11px] text-footer-foreground">Min Withdraw</p>
-                  <p className="font-display text-xl font-black text-sun tabular-nums">
-                    ₦{(overview?.minWithdrawalNaira ?? 25000).toLocaleString()}
-                  </p>
+                  <p className="font-display text-xl font-black text-sun tabular-nums">₦{(overview?.minWithdrawalNaira ?? 25000).toLocaleString()}</p>
                 </div>
               </div>
             </section>
 
-            {/* Admin Tabs */}
+            {/* RBAC-Filtered Admin Tabs */}
             <div className="flex flex-wrap gap-2">
-              {(
-                [
-                  { id: 'overview', label: 'Settings & WhatsApp' },
-                  { id: 'members', label: `Members (${members.length})` },
-                  { id: 'receipts', label: `Deposits & Receipts (${receipts.length})` },
-                  { id: 'withdrawals', label: `Withdrawals (${overview?.stats.pendingWithdrawals ?? 0})` },
-                  { id: 'jobs', label: 'Post Jobs' },
-                  { id: 'plans', label: 'Plans' },
-                ] as Array<{ id: AdminTab; label: string }>
-              ).map((item) => (
+              {visibleTabs.map((item) => (
                 <button
                   key={item.id}
                   type="button"
@@ -913,122 +1374,70 @@ export function AdminPage({
               ))}
             </div>
 
-            {tab === 'overview' && (
+            {tab === 'overview' && hasPerm(currentAdmin, 'settings') && (
               <div className="grid gap-6 lg:grid-cols-2">
-                {/* Minimum Withdrawal Settings */}
                 <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                   <span className="eyebrow">Payout rules</span>
-                  <h2 className="mt-3 font-display text-2xl font-black text-primary">
-                    Minimum Withdrawal
-                  </h2>
+                  <h2 className="mt-3 font-display text-2xl font-black text-primary">Minimum Withdrawal</h2>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Default is <strong>₦25,000</strong>. Changes update all members in real time. Withdrawals take 24–48 hrs; once approved, Paystack pays within 1 hour.
+                    Default is <strong>₦25,000</strong>. Changes update all members in real time.
                   </p>
-
                   {minFeedback && (
-                    <div
-                      role="status"
-                      className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${
-                        minFeedback.kind === 'ok'
-                          ? 'border-leaf bg-[#effaf1] text-primary'
-                          : 'border-flame bg-background text-flame'
-                      }`}
-                    >
+                    <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${minFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                       {minFeedback.text}
                     </div>
                   )}
-
                   <form onSubmit={handleSaveMinWithdrawal} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
                     <div className="flex-1">
-                      <label htmlFor="min-wdr-amt" className="mb-1.5 block text-xs font-bold text-primary">
-                        Minimum Amount (₦)
-                      </label>
-                      <input
-                        id="min-wdr-amt"
-                        type="number"
-                        min={1000}
-                        max={10000000}
-                        required
-                        value={minWithdrawInput}
-                        onChange={(e) => setMinWithdrawInput(e.target.value)}
-                        className="h-12 w-full rounded-xl border border-input bg-[#fff3cf]/60 px-4 text-sm font-bold text-primary outline-none focus:border-primary focus:bg-white tabular-nums"
-                      />
+                      <label htmlFor="min-wdr-amt" className="mb-1.5 block text-xs font-bold text-primary">Minimum Amount (₦)</label>
+                      <input id="min-wdr-amt" type="number" min={1000} max={10000000} required value={minWithdrawInput} onChange={(e) => setMinWithdrawInput(e.target.value)} className="h-12 w-full rounded-xl border border-input bg-[#fff3cf]/60 px-4 text-sm font-bold text-primary outline-none focus:border-primary focus:bg-white tabular-nums" />
                     </div>
-                    <button
-                      type="submit"
-                      disabled={savingMin}
-                      className="inline-flex h-12 cursor-pointer items-center justify-center rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold disabled:opacity-60"
-                    >
+                    <button type="submit" disabled={savingMin} className="inline-flex h-12 cursor-pointer items-center justify-center rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold disabled:opacity-60">
                       {savingMin ? 'Saving...' : 'Update live'}
                     </button>
                   </form>
-
                   {!envOverride && (
                     <p className="mt-4 text-xs text-muted-foreground">
-                      Tip: Set <code className="font-mono font-bold">ADMIN_USERNAME</code> and{' '}
-                      <code className="font-mono font-bold">ADMIN_PASSCODE</code> in <strong>Settings → Secrets</strong> before sharing publicly.
+                      Tip: Set <code className="font-mono font-bold">ADMIN_EMAIL</code> and <code className="font-mono font-bold">ADMIN_PASSWORD</code> in Vercel Environment Variables.
                     </p>
                   )}
                 </section>
 
-                {/* WhatsApp Group Link Manager */}
+                {/* Platform Settings -> WhatsApp Group */}
                 <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
-                  <span className="eyebrow">WhatsApp group</span>
-                  <h2 className="mt-3 font-display text-2xl font-black text-primary">
-                    Group Invite Link
-                  </h2>
+                  <span className="eyebrow">Platform Settings</span>
+                  <h2 className="mt-3 font-display text-2xl font-black text-primary">WhatsApp Group</h2>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Members see this link right after uploading their receipt.
+                    Configure the invite URL and control who sees the unlocked <strong>Join WhatsApp Group</strong> button.
                   </p>
-
                   {linkFeedback && (
-                    <div
-                      role="status"
-                      className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${
-                        linkFeedback.kind === 'ok'
-                          ? 'border-leaf bg-[#effaf1] text-primary'
-                          : 'border-flame bg-background text-flame'
-                      }`}
-                    >
+                    <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${linkFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                       {linkFeedback.text}
                     </div>
                   )}
-
-                  <form onSubmit={handleSaveGroupLink} className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
-                    <div className="flex-1">
-                      <label htmlFor="wa-group-url" className="mb-1.5 block text-xs font-bold text-primary">
-                        WhatsApp Group URL
-                      </label>
-                      <input
-                        id="wa-group-url"
-                        type="url"
-                        value={groupLinkInput}
-                        onChange={(e) => setGroupLinkInput(e.target.value)}
-                        placeholder="https://chat.whatsapp.com/YourInviteCode"
-                        className="h-12 w-full rounded-xl border border-input bg-[#fff3cf]/60 px-4 text-sm text-primary outline-none focus:border-primary focus:bg-white"
-                      />
+                  <form onSubmit={handleSaveGroupLink} className="mt-5 grid gap-3">
+                    <div>
+                      <label htmlFor="wa-group-url" className="mb-1.5 block text-xs font-bold text-primary">WhatsApp Invite URL</label>
+                      <input id="wa-group-url" type="url" value={groupLinkInput} onChange={(e) => setGroupLinkInput(e.target.value)} placeholder="https://chat.whatsapp.com/YourInviteCode" className="h-12 w-full rounded-xl border border-input bg-[#fff3cf]/60 px-4 text-sm text-primary outline-none focus:border-primary focus:bg-white" />
+                      <p className="mt-1 text-[11px] text-muted-foreground">Must start with https://chat.whatsapp.com/ or https://wa.me/</p>
                     </div>
-                    <button
-                      type="submit"
-                      disabled={savingLink}
-                      className="inline-flex h-12 cursor-pointer items-center justify-center rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold disabled:opacity-60"
-                    >
-                      {savingLink ? 'Saving...' : 'Save link'}
+                    <div>
+                      <label htmlFor="wa-access-mode" className="mb-1.5 block text-xs font-bold text-primary">Who Can Access</label>
+                      <select id="wa-access-mode" value={groupAccessMode} onChange={(e) => setGroupAccessMode(e.target.value as WhatsAppAccessMode)} className="h-12 w-full rounded-xl border border-input bg-white px-4 text-sm font-semibold text-primary outline-none focus:border-primary">
+                        <option value="paid_only">Paid / Approved Members Only (default)</option>
+                        <option value="receipt_submitted">After Receipt Upload (or Paid)</option>
+                        <option value="all_users">All Logged-in Users</option>
+                      </select>
+                    </div>
+                    <button type="submit" disabled={savingLink} className="inline-flex h-12 w-fit cursor-pointer items-center justify-center rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold disabled:opacity-60">
+                      {savingLink ? 'Saving...' : 'Save WhatsApp Settings'}
                     </button>
                   </form>
-
                   {activeWhatsappHref && (
                     <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-leaf/40 bg-[#effaf1] p-4">
-                      <p className="min-w-0 truncate font-mono text-xs font-bold text-primary">
-                        {activeWhatsappHref}
-                      </p>
-                      <a
-                        href={activeWhatsappHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex h-10 shrink-0 items-center rounded-xl bg-[#16a34a] px-4 text-xs font-extrabold text-white shadow-[0_3px_0_0_#0b6a28]"
-                      >
-                        Join Group →
+                      <p className="min-w-0 truncate font-mono text-xs font-bold text-primary">{activeWhatsappHref}</p>
+                      <a href={activeWhatsappHref} target="_blank" rel="noopener noreferrer" className="inline-flex h-10 shrink-0 items-center rounded-xl bg-[#16a34a] px-4 text-xs font-extrabold text-white shadow-[0_3px_0_0_#0b6a28]">
+                        Test Link →
                       </a>
                     </div>
                   )}
@@ -1036,97 +1445,68 @@ export function AdminPage({
               </div>
             )}
 
-            {tab === 'members' && (
+            {tab === 'members' && hasPerm(currentAdmin, ['users_view', 'users_manage', 'password_reset']) && (
               <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
-                    <h2 className="font-display text-2xl font-black text-primary">
-                      Members
-                    </h2>
-                    <p className="text-xs text-muted-foreground">
-                      Credit, set, or adjust any member&apos;s balance with a comment visible in their History.
-                    </p>
+                    <h2 className="font-display text-2xl font-black text-primary">Members</h2>
+                    <p className="text-xs text-muted-foreground">View member status, adjust balances, manage profiles, or issue temporary passwords.</p>
                   </div>
-                  <input
-                    type="search"
-                    value={memberSearch}
-                    onChange={(e) => setMemberSearch(e.target.value)}
-                    placeholder="Search name, username, or email..."
-                    className="h-10 w-full rounded-xl border border-input bg-[#fff3cf]/50 px-3.5 text-xs text-primary outline-none focus:border-primary sm:w-64"
-                  />
+                  <input type="search" value={memberSearch} onChange={(e) => setMemberSearch(e.target.value)} placeholder="Search name, username, or email..." className="h-10 w-full rounded-xl border border-input bg-[#fff3cf]/50 px-3.5 text-xs text-primary outline-none focus:border-primary sm:w-64" />
                 </div>
 
                 {memberFeedback && (
-                  <div
-                    role="status"
-                    className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${
-                      memberFeedback.kind === 'ok'
-                        ? 'border-leaf bg-[#effaf1] text-primary'
-                        : 'border-flame bg-background text-flame'
-                    }`}
-                  >
+                  <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${memberFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                     {memberFeedback.text}
                   </div>
                 )}
 
                 {filteredMembers.length === 0 ? (
-                  <p className="mt-5 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">
-                    No members match your search yet.
-                  </p>
+                  <p className="mt-5 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">No members match your search yet.</p>
                 ) : (
                   <div className="mt-5 grid gap-4">
                     {filteredMembers.map((m) => (
-                      <div
-                        key={m.id}
-                        className="rounded-2xl border border-input bg-[#fff3cf]/65 p-4 text-xs"
-                      >
+                      <div key={m.id} className="rounded-2xl border border-input bg-[#fff3cf]/65 p-4 text-xs">
                         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-display text-base font-black text-primary">
-                                {m.fullName}
-                              </span>
+                              <span className="font-display text-base font-black text-primary">{m.fullName}</span>
                               <span className="text-muted-foreground">@{m.username}</span>
-                              <span
-                                className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
-                                  m.status === 'active'
-                                    ? 'bg-leaf text-white'
-                                    : 'bg-sun text-primary'
-                                }`}
-                              >
+                              <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${m.status === 'active' ? 'bg-leaf text-white' : 'bg-sun text-primary'}`}>
                                 {m.status}
                               </span>
-                              <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-[10px] font-bold text-primary">
-                                {m.planName}
-                              </span>
+                              {m.isActive === false && (
+                                <span className="rounded-full bg-flame px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-white">
+                                  Suspended
+                                </span>
+                              )}
+                              <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-[10px] font-bold text-primary">{m.planName}</span>
                             </div>
-                            <p className="text-muted-foreground">
-                              {m.email} · {m.phone}
-                            </p>
+                            <p className="text-muted-foreground">{m.email} · {m.phone}</p>
                             <div className="flex flex-wrap items-center gap-3 pt-0.5 text-primary">
-                              <span>
-                                Balance:{' '}
-                                <strong className="font-display text-sm text-leaf tabular-nums">
-                                  ₦{m.walletBalance.toLocaleString()}
-                                </strong>
-                              </span>
-                              <span>
-                                Total earned:{' '}
-                                <strong className="tabular-nums">₦{m.totalEarned.toLocaleString()}</strong>
-                              </span>
-                              <span>
-                                Receipts: <strong>{m.receiptsCount}</strong>
-                              </span>
+                              <span>Balance: <strong className="font-display text-sm text-leaf tabular-nums">₦{m.walletBalance.toLocaleString()}</strong></span>
+                              <span>Total earned: <strong className="tabular-nums">₦{m.totalEarned.toLocaleString()}</strong></span>
+                              <span>Receipts: <strong>{m.receiptsCount}</strong></span>
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => handleOpenCreditModal(m)}
-                            className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105"
-                          >
-                            Credit / Adjust Balance
-                          </button>
+                          <div className="flex flex-wrap gap-2">
+                            {hasPerm(currentAdmin, ['users_manage', 'receipts', 'withdrawals']) && (
+                              <button type="button" onClick={() => handleOpenCreditModal(m)} className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl bg-leaf px-3.5 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105">
+                                Credit / Adjust
+                              </button>
+                            )}
+                            {hasPerm(currentAdmin, 'users_manage') && (
+                              <button type="button" onClick={() => handleOpenEditMember(m)} className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl border border-primary bg-white px-3.5 text-xs font-bold text-primary hover:bg-[#fff3cf]">
+                                Edit User
+                              </button>
+                            )}
+                            {hasPerm(currentAdmin, 'password_reset') && (
+                              <button type="button" onClick={() => handleResetMemberPassword(m)} className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl border border-flame bg-white px-3.5 text-xs font-bold text-flame hover:bg-flame hover:text-white">
+                                Reset Password
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -1135,87 +1515,38 @@ export function AdminPage({
               </section>
             )}
 
-            {tab === 'withdrawals' && (
+            {tab === 'withdrawals' && hasPerm(currentAdmin, 'withdrawals') && (
               <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-2xl font-black text-primary">
-                      Withdrawal Requests
-                    </h2>
-                    <p className="text-xs text-muted-foreground">
-                      Approve to send via Paystack Transfer (pays within 1 hour), leave as pending, or reject & refund.
-                    </p>
-                  </div>
-                </div>
-
+                <h2 className="font-display text-2xl font-black text-primary">Withdrawal Requests</h2>
+                <p className="text-xs text-muted-foreground">Approve to send via Paystack Transfer (pays within 1 hour), or reject & refund.</p>
                 {wdrFeedback && (
-                  <div
-                    role="status"
-                    className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${
-                      wdrFeedback.kind === 'ok'
-                        ? 'border-leaf bg-[#effaf1] text-primary'
-                        : 'border-flame bg-background text-flame'
-                    }`}
-                  >
+                  <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${wdrFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                     {wdrFeedback.text}
                   </div>
                 )}
-
                 {withdrawals.length === 0 ? (
-                  <p className="mt-5 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">
-                    No withdrawal requests yet. New requests appear here live in real time.
-                  </p>
+                  <p className="mt-5 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">No withdrawal requests yet.</p>
                 ) : (
                   <div className="mt-5 grid gap-3">
                     {withdrawals.map((w) => (
-                      <div
-                        key={w.id}
-                        className="flex flex-col gap-3 rounded-2xl border border-input bg-[#fff3cf]/70 p-4 sm:flex-row sm:items-center sm:justify-between"
-                      >
+                      <div key={w.id} className="flex flex-col gap-3 rounded-2xl border border-input bg-[#fff3cf]/70 p-4 sm:flex-row sm:items-center sm:justify-between">
                         <div className="min-w-0 space-y-1 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-display text-base font-black text-primary">
-                              ₦{w.amount.toLocaleString()}
-                            </span>
+                            <span className="font-display text-base font-black text-primary">₦{w.amount.toLocaleString()}</span>
                             <span className="font-bold text-primary">· {w.memberName}</span>
-                            <span
-                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
-                                w.status === 'paid'
-                                  ? 'bg-leaf text-white'
-                                  : w.status === 'approved'
-                                    ? 'bg-primary text-white'
-                                    : w.status === 'pending'
-                                      ? 'bg-sun text-primary'
-                                      : 'bg-flame text-white'
-                              }`}
-                            >
+                            <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${w.status === 'paid' ? 'bg-leaf text-white' : w.status === 'approved' ? 'bg-primary text-white' : w.status === 'pending' ? 'bg-sun text-primary' : 'bg-flame text-white'}`}>
                               {w.status}
                             </span>
                           </div>
-                          <p className="text-primary">
-                            <strong>{w.bankName}</strong> · {w.accountNumber} · {w.accountName}
-                          </p>
-                          <p className="text-muted-foreground">
-                            {new Date(w.createdAt).toLocaleString()} · {w.note}
-                          </p>
+                          <p className="text-primary"><strong>{w.bankName}</strong> · {w.accountNumber} · {w.accountName}</p>
+                          <p className="text-muted-foreground">{new Date(w.createdAt).toLocaleString()} · {w.note}</p>
                         </div>
-
                         {w.status === 'pending' && (
                           <div className="flex shrink-0 flex-wrap gap-2">
-                            <button
-                              type="button"
-                              disabled={actingWithdrawalId === w.id}
-                              onClick={() => handleApproveWithdrawal(w)}
-                              className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60"
-                            >
+                            <button type="button" disabled={actingWithdrawalId === w.id} onClick={() => handleApproveWithdrawal(w)} className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60">
                               {actingWithdrawalId === w.id ? 'Processing...' : 'Approve & Pay'}
                             </button>
-                            <button
-                              type="button"
-                              disabled={actingWithdrawalId === w.id}
-                              onClick={() => handleRejectWithdrawal(w)}
-                              className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-flame bg-white px-4 text-xs font-bold text-flame hover:bg-flame hover:text-white disabled:opacity-60"
-                            >
+                            <button type="button" disabled={actingWithdrawalId === w.id} onClick={() => handleRejectWithdrawal(w)} className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-flame bg-white px-4 text-xs font-bold text-flame hover:bg-flame hover:text-white disabled:opacity-60">
                               Reject & Refund
                             </button>
                           </div>
@@ -1227,19 +1558,13 @@ export function AdminPage({
               </section>
             )}
 
-            {tab === 'jobs' && (
+            {tab === 'jobs' && hasPerm(currentAdmin, 'tasks') && (
               <div className="grid gap-6 lg:grid-cols-2">
                 <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                   <span className="eyebrow">Add task</span>
                   <h2 className="mt-3 font-display text-2xl font-black text-primary">Post New Job</h2>
                   {jobFeedback && (
-                    <div
-                      className={`mt-3 rounded-xl border-2 px-4 py-2.5 text-xs font-bold ${
-                        jobFeedback.kind === 'ok'
-                          ? 'border-leaf bg-[#effaf1] text-primary'
-                          : 'border-flame bg-background text-flame'
-                      }`}
-                    >
+                    <div className={`mt-3 rounded-xl border-2 px-4 py-2.5 text-xs font-bold ${jobFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                       {jobFeedback.text}
                     </div>
                   )}
@@ -1289,7 +1614,6 @@ export function AdminPage({
                 <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                   <h2 className="font-display text-2xl font-black text-primary">Active Jobs</h2>
                   <div className="mt-4 grid gap-3">
-                    {/* Locked Default Tasks */}
                     <div className="rounded-2xl border border-leaf/40 bg-[#effaf1] p-4 text-xs">
                       <div className="flex items-center justify-between">
                         <span className="font-display text-sm font-black text-primary">Post What You Eat</span>
@@ -1304,21 +1628,14 @@ export function AdminPage({
                       </div>
                       <p className="mt-1 text-muted-foreground">₦250 (Magnate) · ₦500 (Tycoon) · 24h timer</p>
                     </div>
-
                     {jobs.map((job) => (
                       <div key={job.id} className="flex items-start justify-between gap-3 rounded-2xl border border-input bg-[#fff3cf]/70 p-4 text-xs">
                         <div>
                           <p className="font-display text-sm font-black text-primary">{job.title}</p>
                           <p className="mt-0.5 text-muted-foreground">{job.description}</p>
-                          <p className="mt-1 font-bold text-primary">
-                            ₦{job.rewardNaira.toLocaleString()} · {job.cooldownHours}h timer · {job.targetPlan}
-                          </p>
+                          <p className="mt-1 font-bold text-primary">₦{job.rewardNaira.toLocaleString()} · {job.cooldownHours}h timer · {job.targetPlan}</p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteJob(job.id)}
-                          className="cursor-pointer rounded-lg border border-flame px-2.5 py-1 text-[11px] font-bold text-flame hover:bg-flame hover:text-white"
-                        >
+                        <button type="button" onClick={() => handleDeleteJob(job.id)} className="cursor-pointer rounded-lg border border-flame px-2.5 py-1 text-[11px] font-bold text-flame hover:bg-flame hover:text-white">
                           Delete
                         </button>
                       </div>
@@ -1328,22 +1645,14 @@ export function AdminPage({
               </div>
             )}
 
-            {tab === 'plans' && (
+            {tab === 'plans' && hasPerm(currentAdmin, 'settings') && (
               <div className="grid gap-6 lg:grid-cols-2">
                 <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                   <span className="eyebrow">Add plan</span>
                   <h2 className="mt-3 font-display text-2xl font-black text-primary">Create Extra Plan</h2>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Magnate (₦9,500) and Tycoon (₦16,500) always remain protected as default plans.
-                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">Magnate (₦9,500) and Tycoon (₦16,500) always remain protected as default plans.</p>
                   {planFeedback && (
-                    <div
-                      className={`mt-3 rounded-xl border-2 px-4 py-2.5 text-xs font-bold ${
-                        planFeedback.kind === 'ok'
-                          ? 'border-leaf bg-[#effaf1] text-primary'
-                          : 'border-flame bg-background text-flame'
-                      }`}
-                    >
+                    <div className={`mt-3 rounded-xl border-2 px-4 py-2.5 text-xs font-bold ${planFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                       {planFeedback.text}
                     </div>
                   )}
@@ -1386,32 +1695,17 @@ export function AdminPage({
                   <h2 className="font-display text-2xl font-black text-primary">All Plans</h2>
                   <div className="mt-4 grid gap-3">
                     {plans.map((p) => (
-                      <div
-                        key={p.id}
-                        className={`flex items-start justify-between gap-3 rounded-2xl border p-4 text-xs ${
-                          p.isDefault ? 'border-leaf/40 bg-[#effaf1]' : 'border-input bg-[#fff3cf]/70'
-                        }`}
-                      >
+                      <div key={p.id} className={`flex items-start justify-between gap-3 rounded-2xl border p-4 text-xs ${p.isDefault ? 'border-leaf/40 bg-[#effaf1]' : 'border-input bg-[#fff3cf]/70'}`}>
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="font-display text-sm font-black text-primary">{p.name}</span>
-                            {p.isDefault && (
-                              <span className="rounded-full bg-leaf px-2.5 py-0.5 text-[10px] font-extrabold text-white">DEFAULT</span>
-                            )}
+                            {p.isDefault && <span className="rounded-full bg-leaf px-2.5 py-0.5 text-[10px] font-extrabold text-white">DEFAULT</span>}
                           </div>
-                          <p className="mt-1 font-bold text-primary">
-                            ₦{p.amountNaira.toLocaleString()} · Post ₦{p.postReward.toLocaleString()} · Streak ₦{p.streakReward.toLocaleString()}
-                          </p>
-                          <p className="text-muted-foreground">
-                            Impact bonus ₦{p.impactBonus.toLocaleString()} · Cap {p.monthlyCap}
-                          </p>
+                          <p className="mt-1 font-bold text-primary">₦{p.amountNaira.toLocaleString()} · Post ₦{p.postReward.toLocaleString()} · Streak ₦{p.streakReward.toLocaleString()}</p>
+                          <p className="text-muted-foreground">Impact bonus ₦{p.impactBonus.toLocaleString()} · Cap {p.monthlyCap}</p>
                         </div>
                         {!p.isDefault && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeletePlan(p.id)}
-                            className="cursor-pointer rounded-lg border border-flame px-2.5 py-1 text-[11px] font-bold text-flame hover:bg-flame hover:text-white"
-                          >
+                          <button type="button" onClick={() => handleDeletePlan(p.id)} className="cursor-pointer rounded-lg border border-flame px-2.5 py-1 text-[11px] font-bold text-flame hover:bg-flame hover:text-white">
                             Delete
                           </button>
                         )}
@@ -1422,18 +1716,12 @@ export function AdminPage({
               </div>
             )}
 
-            {tab === 'receipts' && (
+            {tab === 'receipts' && hasPerm(currentAdmin, 'receipts') && (
               <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
-                <h2 className="font-display text-2xl font-black text-primary">
-                  Deposits &amp; Payment Receipts
-                </h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Review each member&apos;s uploaded receipt, add a comment on their deposit, and credit their wallet balance.
-                </p>
+                <h2 className="font-display text-2xl font-black text-primary">Deposits &amp; Payment Receipts</h2>
+                <p className="mt-1 text-xs text-muted-foreground">Review each member&apos;s uploaded receipt, add a comment, and credit their wallet balance.</p>
                 {receipts.length === 0 ? (
-                  <p className="mt-4 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">
-                    No payment receipts uploaded yet.
-                  </p>
+                  <p className="mt-4 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">No payment receipts uploaded yet.</p>
                 ) : (
                   <div className="mt-5 grid gap-3">
                     {receipts.map((item) => (
@@ -1441,15 +1729,7 @@ export function AdminPage({
                         <div className="min-w-0 space-y-1 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-display text-sm font-black text-primary">{item.memberName}</span>
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase ${
-                                item.reviewStatus === 'approved'
-                                  ? 'bg-leaf text-white'
-                                  : item.reviewStatus === 'rejected'
-                                    ? 'bg-flame text-white'
-                                    : 'bg-sun text-primary'
-                              }`}
-                            >
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase ${item.reviewStatus === 'approved' ? 'bg-leaf text-white' : item.reviewStatus === 'rejected' ? 'bg-flame text-white' : 'bg-sun text-primary'}`}>
                               {item.reviewStatus}
                             </span>
                             {item.creditedAmount != null && item.creditedAmount > 0 && (
@@ -1458,26 +1738,14 @@ export function AdminPage({
                               </span>
                             )}
                           </div>
-                          <p className="text-muted-foreground">
-                            {item.memberEmail} · {item.memberPlan} (₦{item.amountNaira.toLocaleString()}) · Balance ₦{item.memberWalletBalance.toLocaleString()}
-                          </p>
-                          <p className="font-mono text-[11px] text-primary">
-                            Ref: {item.reference} · {item.fileName} ({formatFileSize(item.sizeBytes)})
-                          </p>
-                          {item.senderNote && (
-                            <p className="text-primary"><strong>Member note:</strong> {item.senderNote}</p>
-                          )}
+                          <p className="text-muted-foreground">{item.memberEmail} · {item.memberPlan} (₦{item.amountNaira.toLocaleString()}) · Balance ₦{item.memberWalletBalance.toLocaleString()}</p>
+                          <p className="font-mono text-[11px] text-primary">Ref: {item.reference} · {item.fileName} ({formatFileSize(item.sizeBytes)})</p>
+                          {item.senderNote && <p className="text-primary"><strong>Member note:</strong> {item.senderNote}</p>}
                           {item.adminComment && (
-                            <p className="rounded-lg bg-white px-2.5 py-1.5 text-primary">
-                              <strong className="text-leaf">Admin comment:</strong> {item.adminComment}
-                            </p>
+                            <p className="rounded-lg bg-white px-2.5 py-1.5 text-primary"><strong className="text-leaf">Admin comment:</strong> {item.adminComment}</p>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenPreview(item)}
-                          className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-primary px-4 text-xs font-extrabold text-white hover:brightness-110"
-                        >
+                        <button type="button" onClick={() => handleOpenPreview(item)} className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-primary px-4 text-xs font-extrabold text-white hover:brightness-110">
                           Review &amp; Credit
                         </button>
                       </div>
@@ -1486,9 +1754,387 @@ export function AdminPage({
                 )}
               </section>
             )}
+
+            {/* Super Admin Only: Manage Admins / Staff */}
+            {tab === 'admins' && currentAdmin?.role === 'super_admin' && (
+              <div className="space-y-6">
+                <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
+                  <span className="eyebrow">Super Admin Only</span>
+                  <h2 className="mt-3 font-display text-2xl font-black text-primary">Create Sub-Admin</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Enter username, email, password, and role.
+                  </p>
+
+                  {adminFeedback && (
+                    <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${adminFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
+                      {adminFeedback.text}
+                    </div>
+                  )}
+
+                  <form onSubmit={handleCreateSubAdmin} className="mt-5 grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <label htmlFor="new-adm-username" className="mb-1.5 block text-xs font-bold text-primary">Username</label>
+                      <input
+                        id="new-adm-username"
+                        type="text"
+                        required
+                        autoComplete="off"
+                        maxLength={32}
+                        value={newAdminUsername}
+                        onChange={(e) => setNewAdminUsername(e.target.value)}
+                        placeholder="e.g. receipt_staff"
+                        className="h-11 w-full rounded-xl border border-input px-3.5 text-sm text-primary outline-none focus:border-primary"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="new-adm-email" className="mb-1.5 block text-xs font-bold text-primary">Email</label>
+                      <input
+                        id="new-adm-email"
+                        type="email"
+                        required
+                        autoComplete="off"
+                        value={newAdminEmail}
+                        onChange={(e) => setNewAdminEmail(e.target.value)}
+                        placeholder="admin@impactra.com"
+                        className="h-11 w-full rounded-xl border border-input px-3.5 text-sm text-primary outline-none focus:border-primary"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="new-adm-password" className="mb-1.5 block text-xs font-bold text-primary">Password</label>
+                      <div className="relative">
+                        <input
+                          id="new-adm-password"
+                          type={showNewAdminPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="new-password"
+                          minLength={6}
+                          maxLength={128}
+                          value={newAdminPassword}
+                          onChange={(e) => setNewAdminPassword(e.target.value)}
+                          placeholder="Minimum 6 characters"
+                          className="h-11 w-full rounded-xl border border-input px-3.5 pr-16 text-sm text-primary outline-none focus:border-primary"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewAdminPassword((prev) => !prev)}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer text-xs font-bold text-primary/70 hover:text-primary"
+                        >
+                          {showNewAdminPassword ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="new-adm-role" className="mb-1.5 block text-xs font-bold text-primary">Role</label>
+                      <select
+                        id="new-adm-role"
+                        value={newAdminRole}
+                        onChange={(e) => setNewAdminRole(e.target.value)}
+                        className="h-11 w-full rounded-xl border border-input bg-white px-3.5 text-sm font-semibold text-primary outline-none focus:border-primary"
+                      >
+                        {ROLE_OPTIONS.map((role) => (
+                          <option key={role.id} value={role.id}>
+                            {role.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <button type="submit" disabled={creatingAdmin} className="inline-flex h-12 w-fit cursor-pointer items-center justify-center rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold disabled:opacity-60">
+                        {creatingAdmin ? 'Creating...' : 'Create Admin'}
+                      </button>
+                    </div>
+                  </form>
+                </section>
+
+                <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
+                  <h2 className="font-display text-2xl font-black text-primary">Sub-Admins &amp; Staff ({subAdmins.length})</h2>
+                  {subAdmins.length === 0 ? (
+                    <p className="mt-4 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">No sub-admins created yet.</p>
+                  ) : (
+                    <div className="mt-4 overflow-x-auto">
+                      <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+                        <thead>
+                          <tr className="border-b-2 border-primary/20 text-[11px] font-extrabold uppercase tracking-wider text-muted-foreground">
+                            <th className="py-2.5 pr-3">Username</th>
+                            <th className="py-2.5 pr-3">Label</th>
+                            <th className="py-2.5 pr-3">Email</th>
+                            <th className="py-2.5 pr-3">Phone</th>
+                            <th className="py-2.5 pr-3">Permissions</th>
+                            <th className="py-2.5 pr-3">Status</th>
+                            <th className="py-2.5 pr-3">Last Login</th>
+                            <th className="py-2.5">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                          {subAdmins.map((adm) => (
+                            <tr key={adm.id} className="align-top">
+                              <td className="py-3 pr-3 font-mono font-bold text-primary">{adm.username}</td>
+                              <td className="py-3 pr-3 text-primary">{adm.label || '—'}</td>
+                              <td className="py-3 pr-3 text-muted-foreground">{adm.email || 'Not added'}</td>
+                              <td className="py-3 pr-3 text-muted-foreground">{adm.phone || 'Not added'}</td>
+                              <td className="py-3 pr-3">
+                                <div className="flex flex-wrap gap-1">
+                                  {adm.permissions.map((perm) => (
+                                    <span key={perm} className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">
+                                      {perm}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-3 pr-3">
+                                <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${adm.isActive ? 'bg-leaf text-white' : 'bg-flame text-white'}`}>
+                                  {adm.isActive ? 'Active' : 'Suspended'}
+                                </span>
+                              </td>
+                              <td className="py-3 pr-3 text-[11px] text-muted-foreground">
+                                {adm.lastLoginAt ? new Date(adm.lastLoginAt).toLocaleString() : 'Never'}
+                              </td>
+                              <td className="py-3">
+                                <div className="flex flex-wrap gap-1.5">
+                                  <button type="button" onClick={() => handleOpenEditAdmin(adm)} className="cursor-pointer rounded-lg border border-primary bg-white px-2.5 py-1 text-[11px] font-bold text-primary hover:bg-[#fff3cf]">
+                                    Edit
+                                  </button>
+                                  <button type="button" onClick={() => handleResetSubAdminPassword(adm)} className="cursor-pointer rounded-lg border border-sun bg-[#fff3cf] px-2.5 py-1 text-[11px] font-bold text-primary hover:brightness-95">
+                                    Reset Pass
+                                  </button>
+                                  <button type="button" onClick={() => handleDeleteSubAdmin(adm)} className="cursor-pointer rounded-lg border border-flame bg-white px-2.5 py-1 text-[11px] font-bold text-flame hover:bg-flame hover:text-white">
+                                    Delete
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* Super Admin Only: Audit Log */}
+            {tab === 'audit' && currentAdmin?.role === 'super_admin' && (
+              <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
+                <span className="eyebrow">Super Admin Only</span>
+                <h2 className="mt-3 font-display text-2xl font-black text-primary">Audit Log</h2>
+                <p className="mt-1 text-xs text-muted-foreground">Tracks sensitive admin actions with actor, target, details, and server timestamp.</p>
+                {auditLogs.length === 0 ? (
+                  <p className="mt-4 rounded-2xl bg-[#fff3cf] p-5 text-sm text-muted-foreground">No audit entries recorded yet.</p>
+                ) : (
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b-2 border-primary/20 text-[11px] font-extrabold uppercase tracking-wider text-muted-foreground">
+                          <th className="py-2.5 pr-3">Time</th>
+                          <th className="py-2.5 pr-3">Actor</th>
+                          <th className="py-2.5 pr-3">Action</th>
+                          <th className="py-2.5 pr-3">Target</th>
+                          <th className="py-2.5">Details</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {auditLogs.map((log) => (
+                          <tr key={log.id} className="align-top">
+                            <td className="py-2.5 pr-3 text-[11px] text-muted-foreground whitespace-nowrap">{new Date(log.createdAt).toLocaleString()}</td>
+                            <td className="py-2.5 pr-3 font-mono font-bold text-primary">
+                              {log.actorIdentifier} <span className="font-sans text-[10px] font-semibold text-muted-foreground">({log.actorRole})</span>
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span className="rounded-full bg-[#fff3cf] px-2 py-0.5 font-mono text-[10px] font-bold text-primary">{log.action}</span>
+                            </td>
+                            <td className="py-2.5 pr-3 text-primary">{log.targetLabel || log.targetId || '—'}</td>
+                            <td className="py-2.5 text-muted-foreground">{log.details || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         )}
       </main>
+
+      {/* One-Time Sub-Admin Credentials Reveal Modal */}
+      {revealedCreds && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={() => setRevealedCreds(null)}>
+          <div className="w-full max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-display text-xl font-black text-primary">{revealedCreds.title}</h3>
+            <p className="mt-2 rounded-xl border border-sun bg-[#fff3cf] px-3.5 py-2.5 text-xs font-bold text-primary">
+              {revealedCreds.notice}
+            </p>
+            <div className="mt-4 space-y-3 rounded-2xl border border-input bg-[#f9fafb] p-4 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase text-muted-foreground">Username</p>
+                  <p className="font-mono text-sm font-black text-primary">{revealedCreds.username}</p>
+                </div>
+                <button type="button" onClick={() => copyText('user', revealedCreds.username)} className="cursor-pointer rounded-lg border border-primary bg-white px-3 py-1.5 text-[11px] font-bold text-primary hover:bg-[#fff3cf]">
+                  {copiedField === 'user' ? 'Copied!' : 'Copy Username'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase text-muted-foreground">Password</p>
+                  <p className="truncate font-mono text-sm font-black text-leaf">{revealedCreds.password}</p>
+                </div>
+                <button type="button" onClick={() => copyText('pass', revealedCreds.password)} className="shrink-0 cursor-pointer rounded-lg border border-leaf bg-white px-3 py-1.5 text-[11px] font-bold text-leaf hover:bg-[#effaf1]">
+                  {copiedField === 'pass' ? 'Copied!' : 'Copy Password'}
+                </button>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => copyText('both', `Username: ${revealedCreds.username}\nPassword: ${revealedCreds.password}`)}
+                className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white"
+              >
+                {copiedField === 'both' ? 'Copied Both!' : 'Copy Both'}
+              </button>
+              <button type="button" onClick={() => setRevealedCreds(null)} className="inline-flex h-11 cursor-pointer items-center justify-center rounded-xl border border-input px-4 text-xs font-bold text-primary hover:bg-[#fff3cf]">
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* One-Time Member Temporary Password Modal */}
+      {memberTempCreds && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={() => setMemberTempCreds(null)}>
+          <div className="w-full max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-display text-xl font-black text-primary">Temporary Member Password</h3>
+            <p className="mt-2 rounded-xl border border-sun bg-[#fff3cf] px-3.5 py-2.5 text-xs font-bold text-primary">{memberTempCreds.notice}</p>
+            <div className="mt-4 rounded-2xl border border-input bg-[#f9fafb] p-4 text-xs">
+              <p className="text-[10px] font-bold uppercase text-muted-foreground">Username</p>
+              <p className="font-mono text-sm font-black text-primary">{memberTempCreds.username}</p>
+              <p className="mt-2 text-[10px] font-bold uppercase text-muted-foreground">Temporary Password</p>
+              <p className="font-mono text-sm font-black text-leaf">{memberTempCreds.password}</p>
+            </div>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => copyText('memberPass', `Username: ${memberTempCreds.username}\nTemp Password: ${memberTempCreds.password}`)}
+                className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white"
+              >
+                {copiedField === 'memberPass' ? 'Copied!' : 'Copy Credentials'}
+              </button>
+              <button type="button" onClick={() => setMemberTempCreds(null)} className="inline-flex h-11 cursor-pointer items-center justify-center rounded-xl border border-input px-4 text-xs font-bold text-primary hover:bg-[#fff3cf]">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Sub-Admin Modal */}
+      {editAdminTarget && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={() => setEditAdminTarget(null)}>
+          <form onSubmit={handleSaveEditAdmin} onClick={(e) => e.stopPropagation()} className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="font-display text-xl font-black text-primary">Edit Admin · {editAdminTarget.username}</h3>
+                <p className="text-xs text-muted-foreground">Add optional email/phone for login, update roles, or suspend.</p>
+              </div>
+              <button type="button" onClick={() => setEditAdminTarget(null)} className="cursor-pointer rounded-xl border border-input px-3 py-1 text-xs font-bold text-primary hover:bg-[#fff3cf]">
+                Close
+              </button>
+            </div>
+            <div className="mt-4 grid gap-3">
+              <div>
+                <label htmlFor="ed-adm-label" className="mb-1 block text-xs font-bold text-primary">Label / Name</label>
+                <input id="ed-adm-label" type="text" maxLength={80} value={editAdminLabel} onChange={(e) => setEditAdminLabel(e.target.value)} className="h-11 w-full rounded-xl border border-input px-3.5 text-sm outline-none focus:border-primary" />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="ed-adm-email" className="mb-1 block text-xs font-bold text-primary">Email (optional)</label>
+                  <input id="ed-adm-email" type="email" value={editAdminEmail} onChange={(e) => setEditAdminEmail(e.target.value)} placeholder="staff@example.com" className="h-11 w-full rounded-xl border border-input px-3.5 text-sm outline-none focus:border-primary" />
+                </div>
+                <div>
+                  <label htmlFor="ed-adm-phone" className="mb-1 block text-xs font-bold text-primary">Phone (optional)</label>
+                  <input id="ed-adm-phone" type="tel" value={editAdminPhone} onChange={(e) => setEditAdminPhone(e.target.value)} placeholder="+23480..." className="h-11 w-full rounded-xl border border-input px-3.5 text-sm outline-none focus:border-primary" />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 rounded-xl border border-input bg-[#fff3cf]/50 px-3.5 py-2.5 text-xs font-bold text-primary">
+                <input type="checkbox" checked={editAdminActive} onChange={(e) => setEditAdminActive(e.target.checked)} className="accent-leaf" />
+                <span>Account Active (uncheck to suspend immediately)</span>
+              </label>
+              <div>
+                <p className="mb-1.5 text-xs font-bold text-primary">Permissions</p>
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                  {PERMISSION_META.map((p) => (
+                    <label key={p.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-input px-3 py-2 text-xs font-semibold text-primary">
+                      <input type="checkbox" checked={editAdminPerms.includes(p.id)} onChange={() => setEditAdminPerms((prev) => togglePerm(prev, p.id))} className="accent-leaf" />
+                      <span>{p.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <button type="submit" disabled={savingAdminEdit} className="mt-5 inline-flex h-12 w-full cursor-pointer items-center justify-center rounded-xl bg-leaf px-5 text-sm font-extrabold text-white shadow-[0_3px_0_0_#0b6a28] disabled:opacity-60">
+              {savingAdminEdit ? 'Saving...' : 'Save Changes'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Member Modal */}
+      {editMemberModal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={() => setEditMemberModal(null)}>
+          <form onSubmit={handleSaveEditMember} onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand">
+            <div className="flex items-start justify-between gap-4">
+              <h3 className="font-display text-xl font-black text-primary">Edit Member</h3>
+              <button type="button" onClick={() => setEditMemberModal(null)} className="cursor-pointer rounded-xl border border-input px-3 py-1 text-xs font-bold text-primary hover:bg-[#fff3cf]">Close</button>
+            </div>
+            <div className="mt-4 grid gap-3 text-xs">
+              <div>
+                <label htmlFor="ed-mem-name" className="mb-1 block font-bold text-primary">Full Name</label>
+                <input id="ed-mem-name" type="text" required value={editMemberName} onChange={(e) => setEditMemberName(e.target.value)} className="h-10 w-full rounded-xl border border-input px-3 outline-none focus:border-primary" />
+              </div>
+              <div>
+                <label htmlFor="ed-mem-email" className="mb-1 block font-bold text-primary">Email</label>
+                <input id="ed-mem-email" type="email" required value={editMemberEmail} onChange={(e) => setEditMemberEmail(e.target.value)} className="h-10 w-full rounded-xl border border-input px-3 outline-none focus:border-primary" />
+              </div>
+              <div>
+                <label htmlFor="ed-mem-phone" className="mb-1 block font-bold text-primary">Phone</label>
+                <input id="ed-mem-phone" type="tel" required value={editMemberPhone} onChange={(e) => setEditMemberPhone(e.target.value)} className="h-10 w-full rounded-xl border border-input px-3 outline-none focus:border-primary" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="ed-mem-plan" className="mb-1 block font-bold text-primary">Plan</label>
+                  <select id="ed-mem-plan" value={editMemberPlan} onChange={(e) => setEditMemberPlan(e.target.value)} className="h-10 w-full rounded-xl border border-input bg-white px-3">
+                    <option value="magnate">Magnate</option>
+                    <option value="tycoon">Tycoon</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="ed-mem-status" className="mb-1 block font-bold text-primary">Payment Status</label>
+                  <select id="ed-mem-status" value={editMemberStatus} onChange={(e) => setEditMemberStatus(e.target.value as 'pending' | 'active')} className="h-10 w-full rounded-xl border border-input bg-white px-3">
+                    <option value="pending">Pending (Unpaid)</option>
+                    <option value="active">Active (Paid)</option>
+                  </select>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 font-bold text-primary">
+                <input type="checkbox" checked={editMemberActive} onChange={(e) => setEditMemberActive(e.target.checked)} className="accent-leaf" />
+                <span>Account Active (uncheck to suspend)</span>
+              </label>
+              <label className="flex items-center gap-2 font-semibold text-flame">
+                <input type="checkbox" checked={editMemberResetPassport} onChange={(e) => setEditMemberResetPassport(e.target.checked)} className="accent-flame" />
+                <span>Reset verification / passport upload status</span>
+              </label>
+            </div>
+            <button type="submit" disabled={savingMemberEdit} className="mt-5 inline-flex h-11 w-full cursor-pointer items-center justify-center rounded-xl bg-leaf px-5 text-sm font-extrabold text-white disabled:opacity-60">
+              {savingMemberEdit ? 'Saving...' : 'Save Member'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Receipt Preview & Deposit Credit/Comment Modal */}
       {previewItem && (
@@ -1526,97 +2172,39 @@ export function AdminPage({
             </div>
 
             {previewItem.senderNote && (
-              <p className="mt-3 rounded-xl bg-[#fff3cf] px-3.5 py-2 text-xs text-primary">
-                <strong>Member note:</strong> {previewItem.senderNote}
-              </p>
+              <p className="mt-3 rounded-xl bg-[#fff3cf] px-3.5 py-2 text-xs text-primary"><strong>Member note:</strong> {previewItem.senderNote}</p>
             )}
 
             <div className="mt-4 rounded-2xl border-2 border-primary/20 bg-[#f9fafb] p-4">
-              <h4 className="font-display text-base font-black text-primary">
-                Deposit Review, Credit &amp; Comment
-              </h4>
+              <h4 className="font-display text-base font-black text-primary">Deposit Review, Credit &amp; Comment</h4>
               {reviewFeedback && (
-                <div
-                  role="status"
-                  className={`mt-2 rounded-xl border px-3 py-2 text-xs font-bold ${
-                    reviewFeedback.kind === 'ok'
-                      ? 'border-leaf bg-[#effaf1] text-primary'
-                      : 'border-flame bg-white text-flame'
-                  }`}
-                >
+                <div role="status" className={`mt-2 rounded-xl border px-3 py-2 text-xs font-bold ${reviewFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-white text-flame'}`}>
                   {reviewFeedback.text}
                 </div>
               )}
-
               <div className="mt-3 grid gap-3">
                 <div>
-                  <label htmlFor="rev-credit" className="mb-1 block text-xs font-bold text-primary">
-                    Amount to credit member (₦)
-                  </label>
-                  <input
-                    id="rev-credit"
-                    type="number"
-                    min={0}
-                    max={100000000}
-                    value={reviewCreditInput}
-                    onChange={(e) => setReviewCreditInput(e.target.value)}
-                    placeholder={
-                      previewItem.creditedAmount != null
-                        ? `Already credited ₦${previewItem.creditedAmount.toLocaleString()}`
-                        : `e.g. ${previewItem.amountNaira}`
-                    }
-                    className="h-11 w-full rounded-xl border border-input bg-white px-3.5 text-sm font-bold text-primary outline-none focus:border-primary tabular-nums"
-                  />
+                  <label htmlFor="rev-credit" className="mb-1 block text-xs font-bold text-primary">Amount to credit member (₦)</label>
+                  <input id="rev-credit" type="number" min={0} max={100000000} value={reviewCreditInput} onChange={(e) => setReviewCreditInput(e.target.value)} placeholder={previewItem.creditedAmount != null ? `Already credited ₦${previewItem.creditedAmount.toLocaleString()}` : `e.g. ${previewItem.amountNaira}`} className="h-11 w-full rounded-xl border border-input bg-white px-3.5 text-sm font-bold text-primary outline-none focus:border-primary tabular-nums" />
                   {previewItem.creditedAmount != null && (
                     <label className="mt-2 flex items-center gap-2 text-[11px] font-medium text-primary">
-                      <input
-                        type="checkbox"
-                        checked={reviewAdditionalCheck}
-                        onChange={(e) => setReviewAdditionalCheck(e.target.checked)}
-                      />
+                      <input type="checkbox" checked={reviewAdditionalCheck} onChange={(e) => setReviewAdditionalCheck(e.target.checked)} />
                       <span>Add as additional credit on top of ₦{previewItem.creditedAmount.toLocaleString()}</span>
                     </label>
                   )}
                 </div>
-
                 <div>
-                  <label htmlFor="rev-comment" className="mb-1 block text-xs font-bold text-primary">
-                    Admin comment on deposit (visible to member)
-                  </label>
-                  <textarea
-                    id="rev-comment"
-                    rows={2}
-                    maxLength={300}
-                    value={reviewCommentInput}
-                    onChange={(e) => setReviewCommentInput(e.target.value)}
-                    placeholder="e.g. Receipt verified — ₦9,500 credited to your wallet."
-                    className="w-full rounded-xl border border-input bg-white p-3 text-xs text-primary outline-none focus:border-primary"
-                  />
+                  <label htmlFor="rev-comment" className="mb-1 block text-xs font-bold text-primary">Admin comment on deposit (visible to member)</label>
+                  <textarea id="rev-comment" rows={2} maxLength={300} value={reviewCommentInput} onChange={(e) => setReviewCommentInput(e.target.value)} placeholder="e.g. Receipt verified — ₦9,500 credited to your wallet." className="w-full rounded-xl border border-input bg-white p-3 text-xs text-primary outline-none focus:border-primary" />
                 </div>
-
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={submittingReview}
-                    onClick={() => handleReviewReceipt('approve')}
-                    className="inline-flex h-10 flex-1 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60"
-                  >
+                  <button type="button" disabled={submittingReview} onClick={() => handleReviewReceipt('approve')} className="inline-flex h-10 flex-1 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60">
                     {submittingReview ? 'Saving...' : 'Approve & Credit'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={submittingReview}
-                    onClick={() => handleReviewReceipt('comment')}
-                    className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-primary bg-white px-4 text-xs font-bold text-primary hover:bg-[#fff3cf] disabled:opacity-60"
-                  >
+                  <button type="button" disabled={submittingReview} onClick={() => handleReviewReceipt('comment')} className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-primary bg-white px-4 text-xs font-bold text-primary hover:bg-[#fff3cf] disabled:opacity-60">
                     Save Comment
                   </button>
-                  <button
-                    type="button"
-                    disabled={submittingReview}
-                    onClick={() => handleReviewReceipt('reject')}
-                    className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-flame bg-white px-4 text-xs font-bold text-flame hover:bg-flame hover:text-white disabled:opacity-60"
-                  >
+                  <button type="button" disabled={submittingReview} onClick={() => handleReviewReceipt('reject')} className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-flame bg-white px-4 text-xs font-bold text-flame hover:bg-flame hover:text-white disabled:opacity-60">
                     Reject
                   </button>
                 </div>
@@ -1628,100 +2216,40 @@ export function AdminPage({
 
       {/* Manual Member Balance Credit / Adjustment Modal */}
       {creditModalMember && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4"
-          onClick={() => setCreditModalMember(null)}
-        >
-          <form
-            onSubmit={handleSubmitMemberCredit}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand"
-          >
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onClick={() => setCreditModalMember(null)}>
+          <form onSubmit={handleSubmitMemberCredit} onClick={(e) => e.stopPropagation()} className="w-full max-w-md rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-brand">
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h3 className="font-display text-xl font-black text-primary">
-                  Credit / Adjust Balance
-                </h3>
-                <p className="text-xs text-muted-foreground">
-                  {creditModalMember.fullName} · Current: ₦{creditModalMember.walletBalance.toLocaleString()}
-                </p>
+                <h3 className="font-display text-xl font-black text-primary">Credit / Adjust Balance</h3>
+                <p className="text-xs text-muted-foreground">{creditModalMember.fullName} · Current: ₦{creditModalMember.walletBalance.toLocaleString()}</p>
               </div>
-              <button
-                type="button"
-                onClick={() => setCreditModalMember(null)}
-                className="cursor-pointer rounded-xl border border-input px-3 py-1 text-xs font-bold text-primary hover:bg-[#fff3cf]"
-              >
-                Close
-              </button>
+              <button type="button" onClick={() => setCreditModalMember(null)} className="cursor-pointer rounded-xl border border-input px-3 py-1 text-xs font-bold text-primary hover:bg-[#fff3cf]">Close</button>
             </div>
-
             <div className="mt-4 grid gap-3">
               <div>
                 <label className="mb-1 block text-xs font-bold text-primary">Action</label>
                 <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: 'add', label: 'Add (+)' },
-                      { id: 'set', label: 'Set (=)' },
-                      { id: 'deduct', label: 'Deduct (-)' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setCreditMode(opt.id)}
-                      className={`h-10 cursor-pointer rounded-xl text-xs font-extrabold transition-colors ${
-                        creditMode === opt.id
-                          ? 'bg-primary text-white'
-                          : 'border border-input bg-[#fff3cf]/60 text-primary'
-                      }`}
-                    >
+                  {([
+                    { id: 'add', label: 'Add (+)' },
+                    { id: 'set', label: 'Set (=)' },
+                    { id: 'deduct', label: 'Deduct (-)' },
+                  ] as const).map((opt) => (
+                    <button key={opt.id} type="button" onClick={() => setCreditMode(opt.id)} className={`h-10 cursor-pointer rounded-xl text-xs font-extrabold transition-colors ${creditMode === opt.id ? 'bg-primary text-white' : 'border border-input bg-[#fff3cf]/60 text-primary'}`}>
                       {opt.label}
                     </button>
                   ))}
                 </div>
               </div>
-
               <div>
-                <label htmlFor="cred-amt" className="mb-1 block text-xs font-bold text-primary">
-                  Amount (₦)
-                </label>
-                <input
-                  id="cred-amt"
-                  type="number"
-                  required
-                  min={creditMode === 'set' ? 0 : 1}
-                  max={100000000}
-                  value={creditAmountInput}
-                  onChange={(e) => setCreditAmountInput(e.target.value)}
-                  placeholder="Enter amount in Naira"
-                  className="h-11 w-full rounded-xl border border-input bg-white px-3.5 text-sm font-bold text-primary outline-none focus:border-primary tabular-nums"
-                />
+                <label htmlFor="cred-amt" className="mb-1 block text-xs font-bold text-primary">Amount (₦)</label>
+                <input id="cred-amt" type="number" required min={creditMode === 'set' ? 0 : 1} max={100000000} value={creditAmountInput} onChange={(e) => setCreditAmountInput(e.target.value)} placeholder="Enter amount in Naira" className="h-11 w-full rounded-xl border border-input bg-white px-3.5 text-sm font-bold text-primary outline-none focus:border-primary tabular-nums" />
               </div>
-
               <div>
-                <label htmlFor="cred-comment" className="mb-1 block text-xs font-bold text-primary">
-                  Comment / reason (visible to member)
-                </label>
-                <textarea
-                  id="cred-comment"
-                  rows={2}
-                  maxLength={300}
-                  value={creditCommentInput}
-                  onChange={(e) => setCreditCommentInput(e.target.value)}
-                  placeholder="e.g. Manual deposit verified after bank alert check."
-                  className="w-full rounded-xl border border-input bg-white p-3 text-xs text-primary outline-none focus:border-primary"
-                />
+                <label htmlFor="cred-comment" className="mb-1 block text-xs font-bold text-primary">Comment / reason (visible to member)</label>
+                <textarea id="cred-comment" rows={2} maxLength={300} value={creditCommentInput} onChange={(e) => setCreditCommentInput(e.target.value)} placeholder="e.g. Manual deposit verified after bank alert check." className="w-full rounded-xl border border-input bg-white p-3 text-xs text-primary outline-none focus:border-primary" />
               </div>
             </div>
-
-            <button
-              type="submit"
-              disabled={savingCredit}
-              className="mt-5 inline-flex h-12 w-full cursor-pointer items-center justify-center rounded-xl bg-leaf px-5 text-sm font-extrabold text-white shadow-[0_3px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60"
-            >
+            <button type="submit" disabled={savingCredit} className="mt-5 inline-flex h-12 w-full cursor-pointer items-center justify-center rounded-xl bg-leaf px-5 text-sm font-extrabold text-white shadow-[0_3px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60">
               {savingCredit ? 'Updating...' : 'Apply Balance Update'}
             </button>
           </form>

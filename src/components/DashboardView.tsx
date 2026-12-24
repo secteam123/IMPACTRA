@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { CustomJobSpec, MemberProfile, WithdrawalStatus } from '../types/impactra';
+import { API, isSafeWhatsAppUrl } from '../config/routes';
+import type {
+  CustomJobSpec,
+  MemberProfile,
+  WhatsAppAccessState,
+  WithdrawalStatus,
+} from '../types/impactra';
 
 interface DashboardViewProps {
   member: MemberProfile;
@@ -166,11 +172,42 @@ export function DashboardView({
   const [customJobs, setCustomJobs] = useState<CustomJobSpec[]>([]);
   const [completingJobId, setCompletingJobId] = useState<string | null>(null);
 
+  // Unpaid/Pending payment actions directly inside Dashboard
+  const [retryPayLoading, setRetryPayLoading] = useState(false);
+  const [pendingAccount, setPendingAccount] = useState<{
+    reference: string;
+    accountNumber: string;
+    accountName: string;
+    bankName: string;
+    amountNaira: number;
+    planName: string;
+  } | null>(null);
+  const [pendingCopied, setPendingCopied] = useState(false);
+  const [pendingPayNote, setPendingPayNote] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [pendingReceiptFile, setPendingReceiptFile] = useState<File | null>(null);
+  const [pendingReceiptNote, setPendingReceiptNote] = useState('');
+  const [uploadingPendingReceipt, setUploadingPendingReceipt] = useState(false);
+  const [unlockedWhatsappUrl, setUnlockedWhatsappUrl] = useState<string | null>(null);
+  const [whatsappAccess, setWhatsappAccess] = useState<WhatsAppAccessState | null>(
+    member.whatsappGroup ?? null,
+  );
+
+  const authHeaders = useCallback(
+    (includeJson = false): Record<string, string> => {
+      const h: Record<string, string> = {};
+      if (includeJson) h['Content-Type'] = 'application/json';
+      if (token && token !== 'cookie') h.Authorization = `Bearer ${token}`;
+      return h;
+    },
+    [token],
+  );
 
   const refreshMember = useCallback(async () => {
     try {
-      const res = await fetch('/api/me', {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await fetch(API.me, {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(),
       });
       if (!res.ok) return;
       const data = (await res.json()) as { member?: MemberProfile };
@@ -178,12 +215,36 @@ export function DashboardView({
     } catch {
       // Ignore transient error
     }
-  }, [token, onMemberUpdated]);
+  }, [authHeaders, onMemberUpdated]);
+
+  const refreshWhatsappAccess = useCallback(async () => {
+    try {
+      const res = await fetch(API.configWhatsapp, {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { whatsappGroup?: WhatsAppAccessState };
+      if (data.whatsappGroup) {
+        setWhatsappAccess(data.whatsappGroup);
+        if (data.whatsappGroup.unlocked && isSafeWhatsAppUrl(data.whatsappGroup.url)) {
+          setUnlockedWhatsappUrl(data.whatsappGroup.url);
+        } else {
+          setUnlockedWhatsappUrl(null);
+        }
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, [authHeaders]);
 
   const refreshJobs = useCallback(async () => {
     try {
-      const res = await fetch('/api/jobs', {
-        headers: { Authorization: `Bearer ${token}` },
+      const res = await fetch(API.jobs, {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(),
       });
       if (!res.ok) return;
       const data = (await res.json()) as { jobs?: CustomJobSpec[] };
@@ -191,15 +252,123 @@ export function DashboardView({
     } catch {
       // Ignore transient error
     }
-  }, [token]);
+  }, [authHeaders]);
+
+  const handleRetryPaystack = async () => {
+    setPendingPayNote(null);
+    setRetryPayLoading(true);
+    try {
+      const res = await fetch(API.paystackInitialize, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(true),
+        body: JSON.stringify({ plan: member.plan }),
+      });
+      const data = (await res.json()) as {
+        reference?: string;
+        accountNumber?: string;
+        accountName?: string;
+        bankName?: string;
+        amountNaira?: number;
+        planName?: string;
+        message?: string;
+      };
+      if (!res.ok || !data.accountNumber || !data.reference) {
+        setPendingPayNote({
+          kind: 'err',
+          text: data.message || 'Paystack virtual account is unavailable right now. You can upload a receipt after transferring manually.',
+        });
+        return;
+      }
+      setPendingAccount({
+        reference: data.reference,
+        accountNumber: data.accountNumber,
+        accountName: data.accountName || 'IMPACTRA NETWORK',
+        bankName: data.bankName || 'Paystack Virtual Bank',
+        amountNaira: data.amountNaira || member.planDetails.amountNaira,
+        planName: data.planName || member.planName,
+      });
+      setPendingPayNote({
+        kind: 'ok',
+        text: 'Transfer account generated! Send the exact amount, then upload your receipt below.',
+      });
+    } catch {
+      setPendingPayNote({ kind: 'err', text: 'Could not reach Paystack right now. Please try again.' });
+    } finally {
+      setRetryPayLoading(false);
+    }
+  };
+
+  const handleUploadDashboardReceipt = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pendingReceiptFile) {
+      setPendingPayNote({ kind: 'err', text: 'Choose your receipt image (JPG/PNG/WEBP) or PDF first.' });
+      return;
+    }
+    setPendingPayNote(null);
+    setUploadingPendingReceipt(true);
+    try {
+      const fileBase64 = await readFileAsBase64(pendingReceiptFile);
+      const res = await fetch(API.paystackUploadReceipt, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          reference: pendingAccount?.reference || member.paystackReference || '',
+          fileName: pendingReceiptFile.name,
+          mimeType: pendingReceiptFile.type.toLowerCase(),
+          fileBase64,
+          senderNote: pendingReceiptNote.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        member?: MemberProfile;
+        whatsappGroupUrl?: string | null;
+        message?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setPendingPayNote({ kind: 'err', text: data.message || 'Receipt upload failed. Please try again.' });
+        return;
+      }
+      if (data.member) onMemberUpdated(data.member);
+      if (isSafeWhatsAppUrl(data.whatsappGroupUrl ?? null)) {
+        setUnlockedWhatsappUrl(data.whatsappGroupUrl!);
+      }
+      await refreshWhatsappAccess();
+      setPendingReceiptFile(null);
+      setPendingReceiptNote('');
+      setPendingPayNote({
+        kind: 'ok',
+        text: 'Receipt uploaded! Admin will review your payment and unlock your account.',
+      });
+    } catch {
+      setPendingPayNote({ kind: 'err', text: 'Network error while uploading your receipt.' });
+    } finally {
+      setUploadingPendingReceipt(false);
+    }
+  };
 
   useEffect(() => {
+    refreshMember();
     refreshJobs();
-  }, [refreshJobs]);
+    refreshWhatsappAccess();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshMember();
+        refreshJobs();
+        refreshWhatsappAccess();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [refreshMember, refreshJobs, refreshWhatsappAccess]);
 
   // Real-time updates via Server-Sent Events (instant sync for approvals, jobs, plans, min withdrawal)
   useEffect(() => {
-    const es = new EventSource('/api/events');
+    const es = new EventSource(API.events);
     es.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as { type?: string };
@@ -210,6 +379,7 @@ export function DashboardView({
           msg.type === 'plans:updated'
         ) {
           refreshMember();
+          refreshWhatsappAccess();
         }
         if (msg.type === 'jobs:updated') {
           refreshJobs();
@@ -221,7 +391,7 @@ export function DashboardView({
     return () => {
       es.close();
     };
-  }, [refreshMember, refreshJobs]);
+  }, [refreshMember, refreshJobs, refreshWhatsappAccess]);
 
   // Tick timer every 30s so cooldown countdown updates live
   useEffect(() => {
@@ -290,12 +460,11 @@ export function DashboardView({
 
     try {
       const fileBase64 = await readFileAsBase64(mealFile);
-      const res = await fetch('/api/tasks/post-meal', {
+      const res = await fetch(API.tasksPostMeal, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(true),
         body: JSON.stringify({
           fileName: mealFile.name,
           mimeType: mealFile.type.toLowerCase(),
@@ -315,6 +484,7 @@ export function DashboardView({
       }
 
       onMemberUpdated(data.member);
+      await refreshMember();
       setNowMs(Date.now());
       closeMealModal();
       setTab('jobs');
@@ -335,12 +505,11 @@ export function DashboardView({
     setClaimingStreak(true);
 
     try {
-      const res = await fetch('/api/tasks/claim-streak', {
+      const res = await fetch(API.tasksClaimStreak, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(true),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -355,6 +524,7 @@ export function DashboardView({
       }
 
       onMemberUpdated(data.member);
+      await refreshMember();
       setNowMs(Date.now());
       setTaskBanner({
         kind: 'ok',
@@ -369,21 +539,30 @@ export function DashboardView({
 
   const handleWithdraw = async (e: FormEvent) => {
     e.preventDefault();
+    if (withdrawing) return;
     setWithdrawMsg(null);
     setWithdrawing(true);
 
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `wdr_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+
     try {
-      const res = await fetch('/api/withdrawals', {
+      const res = await fetch(API.withdrawals, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...authHeaders(true),
+          'Idempotency-Key': idempotencyKey,
         },
         body: JSON.stringify({
           bankName,
           accountNumber,
           accountName,
           amount: Number(withdrawAmount),
+          idempotencyKey,
         }),
       });
       const data = (await res.json()) as {
@@ -398,6 +577,7 @@ export function DashboardView({
       }
 
       onMemberUpdated(data.member);
+      await refreshMember();
       setAccountNumber('');
       setWithdrawMsg({
         kind: 'ok',
@@ -415,9 +595,11 @@ export function DashboardView({
     setTaskBanner(null);
     setCompletingJobId(job.id);
     try {
-      const res = await fetch(`/api/tasks/complete-job/${encodeURIComponent(job.id)}`, {
+      const res = await fetch(API.tasksCompleteJob(job.id), {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+        cache: 'no-store',
+        headers: authHeaders(),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -430,6 +612,7 @@ export function DashboardView({
         return;
       }
       onMemberUpdated(data.member);
+      await refreshMember();
       setNowMs(Date.now());
       setTaskBanner({
         kind: 'ok',
@@ -536,22 +719,123 @@ export function DashboardView({
             </div>
 
             {member.status === 'pending' && (
-              <section className="rounded-2xl border-2 border-sun bg-[#fff3cf] p-4 text-xs leading-relaxed text-primary shadow-sm">
-                <p className="font-display text-sm font-black text-primary">
-                  Pending admin review
+              <section className="space-y-4 rounded-[1.5rem] border-2 border-sun bg-[#fff3cf] p-5 text-xs leading-relaxed text-primary shadow-sm">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="font-display text-base font-black text-primary">
+                      Payment Pending · Account Unpaid
+                    </p>
+                    <p className="mt-0.5 text-primary/85">
+                      {member.fullName} (@{member.username}) · {member.email}
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-flame px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">
+                    {member.planName} · ₦{member.planDetails.amountNaira.toLocaleString()}
+                  </span>
+                </div>
+
+                <p className="text-primary/90">
+                  Paid tasks and withdrawals stay locked until your payment is confirmed or approved by admin. Complete payment with Paystack or upload your transfer receipt below:
                 </p>
-                <p className="mt-1 text-primary/90">
-                  Welcome to your Impactra dashboard! Once your payment is confirmed, admin will approve your account and credit your balance.
-                </p>
-                {Array.isArray(member.depositComments) && member.depositComments.length > 0 && (
+
+                {pendingPayNote && (
+                  <div
+                    role="status"
+                    className={`rounded-xl border px-3 py-2 font-bold ${
+                      pendingPayNote.kind === 'ok'
+                        ? 'border-leaf bg-[#effaf1] text-primary'
+                        : 'border-flame bg-white text-flame'
+                    }`}
+                  >
+                    {pendingPayNote.text}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setTab('history')}
-                    className="mt-2 inline-flex cursor-pointer items-center font-extrabold text-leaf hover:underline"
+                    onClick={handleRetryPaystack}
+                    disabled={retryPayLoading}
+                    className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-primary px-4 text-xs font-extrabold text-white hover:brightness-110 disabled:opacity-60"
                   >
-                    View deposit notes in History →
+                    {retryPayLoading ? 'Connecting Paystack...' : 'Pay / Get transfer account'}
                   </button>
+                  {unlockedWhatsappUrl && (
+                    <a
+                      href={unlockedWhatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-10 items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white hover:brightness-105"
+                    >
+                      Join WhatsApp group →
+                    </a>
+                  )}
+                  {Array.isArray(member.depositComments) && member.depositComments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTab('history')}
+                      className="inline-flex h-10 cursor-pointer items-center font-extrabold text-leaf hover:underline"
+                    >
+                      View deposit notes in History →
+                    </button>
+                  )}
+                </div>
+
+                {pendingAccount && (
+                  <div className="rounded-xl border-2 border-primary/25 bg-white p-3.5 text-primary">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                          {pendingAccount.bankName} · {pendingAccount.accountName}
+                        </p>
+                        <p className="font-display text-2xl font-black tabular-nums tracking-wide text-primary">
+                          {pendingAccount.accountNumber}
+                        </p>
+                        <p className="text-[11px] font-bold text-leaf">
+                          Exact amount: ₦{pendingAccount.amountNaira.toLocaleString()} ({pendingAccount.planName})
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(pendingAccount.accountNumber);
+                            setPendingCopied(true);
+                            window.setTimeout(() => setPendingCopied(false), 1800);
+                          } catch {}
+                        }}
+                        className="cursor-pointer rounded-lg border border-primary px-3 py-1.5 text-[11px] font-extrabold text-primary hover:bg-[#fff3cf]"
+                      >
+                        {pendingCopied ? 'Copied!' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
                 )}
+
+                <form onSubmit={handleUploadDashboardReceipt} className="grid gap-2.5 rounded-xl border border-input bg-white/80 p-3.5">
+                  <p className="text-xs font-extrabold text-primary">Upload Manual Payment Receipt</p>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => setPendingReceiptFile(e.target.files?.[0] ?? null)}
+                    className="block w-full text-xs text-primary file:mr-3 file:cursor-pointer file:rounded-lg file:border-0 file:bg-leaf file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-white"
+                  />
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={pendingReceiptNote}
+                    onChange={(e) => setPendingReceiptNote(e.target.value)}
+                    placeholder="Sender name or transfer note (optional)"
+                    className="h-9 w-full rounded-lg border border-input bg-white px-3 text-xs text-primary outline-none focus:border-primary"
+                  />
+                  <button
+                    type="submit"
+                    disabled={uploadingPendingReceipt || !pendingReceiptFile}
+                    className="inline-flex h-10 w-fit cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {uploadingPendingReceipt ? 'Uploading receipt...' : 'Submit receipt for review'}
+                  </button>
+                </form>
               </section>
             )}
 
@@ -721,6 +1005,63 @@ export function DashboardView({
                 </button>
               </div>
             </section>
+
+            {/* Join WhatsApp Group Card (live server-checked, zero caching) */}
+            {(() => {
+              const wp = whatsappAccess ?? member.whatsappGroup ?? null;
+              const safeUrl = wp?.unlocked && isSafeWhatsAppUrl(wp.url) ? wp.url : null;
+              const isConfigured = wp ? wp.configured : false;
+              return (
+                <section className="rounded-[1.85rem] border-2 border-leaf/60 bg-white p-5 shadow-soft sm:p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold uppercase tracking-[0.14em] text-leaf">
+                        Official Community
+                      </p>
+                      <h2 className="mt-1 font-display text-xl font-black text-primary">
+                        Join WhatsApp Group
+                      </h2>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider ${
+                        safeUrl
+                          ? 'bg-[#dcefd8] text-[#0d5f25]'
+                          : isConfigured
+                            ? 'bg-sun/35 text-primary'
+                            : 'bg-[#f1f5f9] text-muted-foreground'
+                      }`}
+                    >
+                      {safeUrl ? 'Unlocked' : isConfigured ? 'Locked' : 'Coming Soon'}
+                    </span>
+                  </div>
+
+                  {safeUrl ? (
+                    <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        Connect with verified Impactra members, announcements, and live payout updates.
+                      </p>
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-full bg-leaf px-5 text-xs font-extrabold text-white shadow-[0_3px_0_0_#0b6a28] transition-all hover:brightness-105"
+                      >
+                        <span>Join WhatsApp Group</span>
+                        <span aria-hidden="true">→</span>
+                      </a>
+                    </div>
+                  ) : !isConfigured ? (
+                    <p className="mt-2.5 rounded-2xl border border-input bg-[#fff9e8] px-4 py-3 text-xs font-medium text-muted-foreground">
+                      WhatsApp group link coming soon — please check back shortly.
+                    </p>
+                  ) : (
+                    <p className="mt-2.5 rounded-2xl border border-sun bg-[#fff3cf] px-4 py-3 text-xs font-semibold text-primary">
+                      Complete payment or upload your receipt for Admin approval to unlock the WhatsApp Group.
+                    </p>
+                  )}
+                </section>
+              );
+            })()}
           </div>
         )}
 

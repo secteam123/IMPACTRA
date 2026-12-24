@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { API, isSafeWhatsAppUrl } from '../config/routes';
 import type { MemberProfile, PlanId } from '../types/impactra';
 
 interface VirtualAccountDetails {
@@ -30,23 +31,6 @@ interface UploadedReceiptInfo {
 
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
 const ALLOWED_RECEIPT_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
-const WHATSAPP_HOSTS = new Set([
-  'chat.whatsapp.com',
-  'wa.me',
-  'api.whatsapp.com',
-  'whatsapp.com',
-  'www.whatsapp.com',
-]);
-
-function isSafeWhatsAppUrl(raw: string | null): raw is string {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' && WHATSAPP_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -227,7 +211,7 @@ export function AuthPages({
       setWhatsappGroupUrl(null);
 
       // Check only for first-run setup state; once configured, no setup option is ever rendered
-      fetch('/api/admin/status')
+      fetch(API.adminStatus, { credentials: 'include', cache: 'no-store' })
         .then((res) => res.json())
         .then((data: { configured?: boolean }) => {
           setNeedsFirstRunSetup(data.configured === false);
@@ -264,7 +248,10 @@ export function AuthPages({
 
     const checkOnce = async () => {
       try {
-        const res = await fetch(`/api/paystack/verify/${encodeURIComponent(virtualAccount.reference)}`);
+        const res = await fetch(API.paystackVerify(virtualAccount.reference), {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           verified?: boolean;
@@ -351,8 +338,10 @@ export function AuthPages({
     onSetBusy(true);
 
     try {
-      const res = await fetch('/api/paystack/switch-plan', {
+      const res = await fetch(API.paystackSwitchPlan, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pendingToken: virtualAccount.pendingToken,
@@ -396,7 +385,10 @@ export function AuthPages({
     onSetBusy(true);
 
     try {
-      const res = await fetch(`/api/paystack/verify/${encodeURIComponent(virtualAccount.reference)}`);
+      const res = await fetch(API.paystackVerify(virtualAccount.reference), {
+        credentials: 'include',
+        cache: 'no-store',
+      });
       const data = (await res.json()) as {
         verified?: boolean;
         token?: string;
@@ -454,8 +446,10 @@ export function AuthPages({
 
     try {
       const fileBase64 = await readFileAsBase64(receiptFile);
-      const res = await fetch('/api/paystack/upload-receipt', {
+      const res = await fetch(API.paystackUploadReceipt, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pendingToken: virtualAccount.pendingToken,
@@ -505,8 +499,11 @@ export function AuthPages({
     onSetBusy(true);
 
     try {
-      const res = await fetch('/api/paystack/initialize', {
+      // Step 1: Always create & save the unpaid member account FIRST before connecting to Paystack
+      const regRes = await fetch(API.authRegister, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fullName,
@@ -517,6 +514,36 @@ export function AuthPages({
           plan,
         }),
       });
+      const regData = (await regRes.json()) as {
+        ok?: boolean;
+        token?: string;
+        sessionToken?: string;
+        pendingToken?: string;
+        reference?: string;
+        member?: MemberProfile;
+        message?: string;
+      };
+
+      if (!regRes.ok || !regData.member || !(regData.token || regData.sessionToken)) {
+        setError(regData.message || 'Could not create your account. Please check your details and try again.');
+        return;
+      }
+
+      const savedToken = regData.token || regData.sessionToken || '';
+      const savedMember = regData.member;
+      setMemberSession({ token: savedToken, member: savedMember });
+
+      // Step 2: Attempt to generate Paystack bank transfer details (account stays saved even if this fails)
+      const res = await fetch(API.paystackInitialize, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${savedToken}`,
+        },
+        body: JSON.stringify({ plan }),
+      });
       const data = (await res.json()) as Partial<VirtualAccountDetails> & {
         sessionToken?: string;
         member?: MemberProfile;
@@ -524,9 +551,9 @@ export function AuthPages({
       };
 
       if (!res.ok || !data.accountNumber || !data.reference || !data.pendingToken) {
-        setError(
+        setStatusNote(
           data.message ||
-            'Could not generate a Paystack bank transfer account right now. Please check your details and try again.',
+            'Your account has been created with Payment Pending! Paystack is unavailable right now — open your dashboard to view details, upload a receipt, or retry payment anytime.',
         );
         return;
       }
@@ -546,14 +573,15 @@ export function AuthPages({
       });
       setPaymentStep('pay');
       setVerifiedSession(null);
-      setMemberSession(
-        data.sessionToken && data.member ? { token: data.sessionToken, member: data.member } : null,
-      );
+      setMemberSession({
+        token: data.sessionToken || savedToken,
+        member: data.member || savedMember,
+      });
       setUploadedReceipt(null);
       setWhatsappGroupUrl(null);
       window.scrollTo({ top: 0, behavior: 'auto' });
     } catch {
-      setError('Network error while connecting to Paystack. Please try again.');
+      setError('Network error while connecting. If your account was created, you can log in right away.');
     } finally {
       setSubmitting(false);
       onSetBusy(false);
@@ -567,8 +595,10 @@ export function AuthPages({
     onSetBusy(true);
 
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(API.authLogin, {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: email.trim(), password }),
       });
@@ -1321,6 +1351,31 @@ export function AuthPages({
                 </div>
               )}
 
+              {statusNote && memberSession && (
+                <div
+                  role="status"
+                  className="mt-4 space-y-3 rounded-xl border-2 border-leaf bg-[#effaf1] px-4 py-3 text-xs leading-relaxed text-primary"
+                >
+                  <p className="font-bold text-primary">{statusNote}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onAuthenticated(memberSession.token, memberSession.member)}
+                      className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-sm hover:brightness-105"
+                    >
+                      Open my dashboard →
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSwitchMode('login')}
+                      className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-primary bg-white px-4 text-xs font-bold text-primary hover:bg-[#fff3cf]"
+                    >
+                      Log in later
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {error && (
                 <div
                   role="alert"
@@ -1555,7 +1610,7 @@ export function AuthPages({
               <form onSubmit={handleLogin} className="mt-6 grid gap-4">
                 <div>
                   <label htmlFor="li-email" className="mb-1.5 block text-sm font-bold text-primary">
-                    Username or email
+                    Username, Email, or Phone
                   </label>
                   <input
                     id="li-email"
@@ -1564,7 +1619,7 @@ export function AuthPages({
                     autoComplete="username"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Enter username or email"
+                    placeholder="Enter username, email, or phone"
                     className="h-12 w-full rounded-xl border border-input bg-white px-4 text-sm text-primary placeholder:text-muted-foreground/70 outline-none transition-colors focus:border-primary"
                   />
                 </div>

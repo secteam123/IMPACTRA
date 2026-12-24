@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ROUTES } from '../config/routes';
 import type { PlanId } from '../types/impactra';
 
 interface LandingPageProps {
@@ -33,7 +34,7 @@ const FAQS = [
   },
   {
     q: 'How do I pay?',
-    a: 'After the form a one-time Paystack bank account number is generated right on your screen. Transfer the exact amount from any bank app. You do not send a receipt.',
+    a: 'After the form, a one-time Paystack bank account number is generated on your screen. Transfer the exact amount, upload your payment receipt to unlock the WhatsApp group, and admin approves your balance.',
   },
   {
     q: 'What is the difference between the two plans?',
@@ -45,7 +46,7 @@ const FAQS = [
   },
   {
     q: 'How do I withdraw?',
-    a: 'Open Withdraw in your dashboard, choose your bank, enter your account number and confirm the name. The minimum is ₦1,000.',
+    a: 'Open Withdraw in your dashboard, choose your bank, enter your account number and confirm the name. The default minimum is ₦25,000 and admin reviews requests within 24–48 hours.',
   },
 ];
 
@@ -73,11 +74,11 @@ export function LandingPage({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const navItems = [
-    { href: '#earn', label: 'Rewards' },
-    { href: '#plans', label: 'Plans' },
-    { href: '#how', label: 'How it works' },
-    { href: '#programs', label: 'Programs' },
-    { href: '#faq', label: 'FAQ' },
+    { href: ROUTES.sections.earn, label: 'Rewards' },
+    { href: ROUTES.sections.plans, label: 'Plans' },
+    { href: ROUTES.sections.how, label: 'How it works' },
+    { href: ROUTES.sections.programs, label: 'Programs' },
+    { href: ROUTES.sections.faq, label: 'FAQ' },
   ];
 
   return (
@@ -85,7 +86,7 @@ export function LandingPage({
       {/* Header */}
       <header className="fixed inset-x-0 top-0 z-50 border-b border-border bg-background/95 backdrop-blur-xl transition-colors duration-200">
         <div className="mx-auto grid h-16 max-w-7xl grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 sm:flex sm:h-20 sm:justify-between sm:px-6 lg:px-8">
-          <a aria-label="Impactra home" className="min-w-0 shrink-0" href="#top">
+          <a aria-label="Impactra home" className="min-w-0 shrink-0" href={ROUTES.sections.top}>
             <img
               alt="Impactra"
               className="h-9 w-auto sm:h-11"
@@ -699,16 +700,16 @@ export function LandingPage({
 
           <nav className="grid content-start gap-3 text-sm" aria-label="Footer">
             <p className="text-xs font-bold uppercase tracking-widest text-sun">Explore</p>
-            <a href="#earn" className="text-footer-foreground hover:text-white">
+            <a href={ROUTES.sections.earn} className="text-footer-foreground hover:text-white">
               Rewards
             </a>
-            <a href="#plans" className="text-footer-foreground hover:text-white">
+            <a href={ROUTES.sections.plans} className="text-footer-foreground hover:text-white">
               Plans
             </a>
-            <a href="#programs" className="text-footer-foreground hover:text-white">
+            <a href={ROUTES.sections.programs} className="text-footer-foreground hover:text-white">
               Programs
             </a>
-            <a href="#faq" className="text-footer-foreground hover:text-white">
+            <a href={ROUTES.sections.faq} className="text-footer-foreground hover:text-white">
               FAQ
             </a>
           </nav>

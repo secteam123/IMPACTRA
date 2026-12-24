@@ -3,36 +3,70 @@ import { AdminPage } from './components/AdminPage';
 import { AuthPages } from './components/AuthPages';
 import { DashboardView } from './components/DashboardView';
 import { LandingPage } from './components/LandingPage';
+import { API, ROUTES } from './config/routes';
 import type { MemberProfile, PlanId } from './types/impactra';
 
 type AppView = 'home' | 'signup' | 'login' | 'dashboard' | 'admin';
 
+function resolveViewFromLocation(): AppView {
+  const path = window.location.pathname.toLowerCase();
+  const hash = window.location.hash.toLowerCase();
+  if (hash === ROUTES.sections.adminHash || path === ROUTES.admin) return 'admin';
+  if (path === ROUTES.signup) return 'signup';
+  if (path === ROUTES.login) return 'login';
+  if (path === ROUTES.dashboard) return 'dashboard';
+  return 'home';
+}
+
+function viewToPath(view: AppView): string {
+  if (view === 'admin') return ROUTES.admin;
+  if (view === 'signup') return ROUTES.signup;
+  if (view === 'login') return ROUTES.login;
+  if (view === 'dashboard') return ROUTES.dashboard;
+  return ROUTES.home;
+}
+
 export default function App() {
-  const [view, setView] = useState<AppView>(() =>
-    window.location.hash === '#admin' ? 'admin' : 'home',
-  );
+  const [view, setView] = useState<AppView>(() => resolveViewFromLocation());
   const [selectedPlan, setSelectedPlan] = useState<PlanId>('tycoon');
 
-  // Session bearer tokens held strictly in memory (never localStorage)
+  // Bearer tokens kept in memory alongside server-set HttpOnly cookies for refresh persistence on Vercel
   const [token, setToken] = useState<string | null>(null);
   const [member, setMember] = useState<MemberProfile | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminCookieAuthed, setAdminCookieAuthed] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(true);
   const [busy, setBusy] = useState(false);
   const [verifyBanner, setVerifyBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  useEffect(() => {
-    const onHashChange = () => {
-      if (window.location.hash === '#admin') {
-        setView('admin');
+  const navigate = useCallback((next: AppView, replace = false) => {
+    setView(next);
+    const targetPath = viewToPath(next);
+    if (window.location.pathname !== targetPath || (next !== 'admin' && window.location.hash === ROUTES.sections.adminHash)) {
+      if (replace) {
+        window.history.replaceState({}, document.title, targetPath);
+      } else {
+        window.history.pushState({}, document.title, targetPath);
       }
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   useEffect(() => {
-    fetch('/api/config/status')
+    const syncRoute = () => {
+      setView(resolveViewFromLocation());
+    };
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('popstate', syncRoute);
+    };
+  }, []);
+
+  // Load config readiness + restore existing HttpOnly cookie sessions across page refreshes
+  useEffect(() => {
+    fetch(API.configStatus, { credentials: 'include', cache: 'no-store' })
       .then((res) => res.json())
       .then((data: { paystackConfigured?: boolean }) => {
         if (typeof data.paystackConfigured === 'boolean') {
@@ -42,6 +76,28 @@ export default function App() {
       .catch(() => {
         // Keep UI usable
       });
+
+    // Restore admin cookie session if present
+    fetch(API.adminStatus, { credentials: 'include', cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { authenticated?: boolean } | null) => {
+        if (data?.authenticated) {
+          setAdminCookieAuthed(true);
+          setAdminToken((prev) => prev || 'cookie');
+        }
+      })
+      .catch(() => {});
+
+    // Restore member cookie session if present
+    fetch(API.me, { credentials: 'include', cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { member?: MemberProfile } | null) => {
+        if (data?.member) {
+          setMember(data.member);
+          setToken((prev) => prev || 'cookie');
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Verify Paystack return callback reference if present in URL
@@ -51,7 +107,7 @@ export default function App() {
     if (!ref) return;
 
     setBusy(true);
-    fetch(`/api/paystack/verify/${encodeURIComponent(ref)}`)
+    fetch(API.paystackVerify(ref), { credentials: 'include', cache: 'no-store' })
       .then(async (res) => {
         const data = (await res.json()) as {
           verified?: boolean;
@@ -59,13 +115,13 @@ export default function App() {
           member?: MemberProfile;
           message?: string;
         };
-        if (res.ok && data.verified && data.token && data.member) {
-          setToken(data.token);
+        if (res.ok && data.verified && data.member) {
+          setToken(data.token || 'cookie');
           setMember(data.member);
-          setView('dashboard');
+          navigate('dashboard', true);
           setVerifyBanner({
             kind: 'ok',
-            text: `Payment confirmed. Welcome to Impactra ${data.member.planName}.`,
+            text: `Payment confirmed. Welcome to Impactra ${data.member.planName}. Admin will review and credit your balance shortly.`,
           });
         } else {
           setVerifyBanner({
@@ -85,62 +141,60 @@ export default function App() {
         const cleanUrl = window.location.pathname + window.location.hash;
         window.history.replaceState({}, document.title, cleanUrl);
       });
-  }, []);
+  }, [navigate]);
 
   const handleOpenJoin = (plan: PlanId = 'tycoon') => {
     setSelectedPlan(plan);
-    setView('signup');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    navigate('signup');
   };
 
   const handleOpenLogin = () => {
-    setView('login');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    navigate('login');
   };
 
   const handleBackHome = () => {
-    if (window.location.hash === '#admin') {
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-    setView('home');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    navigate('home');
   };
 
   const handleAuthenticated = (newToken: string, profile: MemberProfile) => {
     setAdminToken(null);
-    setToken(newToken);
+    setAdminCookieAuthed(false);
+    setToken(newToken || 'cookie');
     setMember(profile);
-    setView('dashboard');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    navigate('dashboard');
   };
 
-  const handleAdminAuthenticated = useCallback((newAdminToken: string) => {
-    setToken(null);
-    setMember(null);
-    setAdminToken(newAdminToken);
-    setView('admin');
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  }, []);
+  const handleAdminAuthenticated = useCallback(
+    (newAdminToken: string) => {
+      setToken(null);
+      setMember(null);
+      setAdminCookieAuthed(true);
+      setAdminToken(newAdminToken || 'cookie');
+      navigate('admin');
+    },
+    [navigate],
+  );
 
   const handleRedirectLogin = useCallback(() => {
-    if (window.location.hash === '#admin') {
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-    setView('login');
-  }, []);
+    navigate('login', true);
+  }, [navigate]);
 
   const handleLogout = async () => {
-    if (token) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
-    }
+    fetch(API.authLogout, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: token && token !== 'cookie' ? { Authorization: `Bearer ${token}` } : undefined,
+    }).catch(() => {});
     setToken(null);
     setMember(null);
-    setView('home');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    setAdminToken(null);
+    setAdminCookieAuthed(false);
+    setVerifyBanner(null);
+    navigate('home');
   };
+
+  const isAdminSession = Boolean(adminToken || adminCookieAuthed);
 
   return (
     <>
@@ -167,8 +221,11 @@ export default function App() {
 
       {view === 'admin' ? (
         <AdminPage
-          adminToken={adminToken}
-          onAdminTokenChange={setAdminToken}
+          adminToken={isAdminSession ? adminToken || 'cookie' : null}
+          onAdminTokenChange={(next) => {
+            setAdminToken(next);
+            setAdminCookieAuthed(Boolean(next));
+          }}
           onBackHome={handleBackHome}
           onRedirectLogin={handleRedirectLogin}
           onSetBusy={setBusy}
@@ -181,22 +238,28 @@ export default function App() {
           onBackHome={handleBackHome}
           onLogout={handleLogout}
         />
+      ) : view === 'dashboard' && !member ? (
+        <AuthPages
+          mode="login"
+          initialPlan={selectedPlan}
+          paystackConfigured={paystackConfigured}
+          onSwitchMode={(next) => navigate(next)}
+          onBackHome={handleBackHome}
+          onAuthenticated={handleAuthenticated}
+          onAdminAuthenticated={handleAdminAuthenticated}
+          onOpenFirstRunSetup={() => navigate('admin')}
+          onSetBusy={setBusy}
+        />
       ) : view === 'signup' || view === 'login' ? (
         <AuthPages
           mode={view}
           initialPlan={selectedPlan}
           paystackConfigured={paystackConfigured}
-          onSwitchMode={(next) => {
-            setView(next);
-            window.scrollTo({ top: 0, behavior: 'auto' });
-          }}
+          onSwitchMode={(next) => navigate(next)}
           onBackHome={handleBackHome}
           onAuthenticated={handleAuthenticated}
           onAdminAuthenticated={handleAdminAuthenticated}
-          onOpenFirstRunSetup={() => {
-            setView('admin');
-            window.scrollTo({ top: 0, behavior: 'auto' });
-          }}
+          onOpenFirstRunSetup={() => navigate('admin')}
           onSetBusy={setBusy}
         />
       ) : (
@@ -204,10 +267,7 @@ export default function App() {
           onOpenJoin={handleOpenJoin}
           onOpenLogin={handleOpenLogin}
           isAuthenticated={Boolean(member && token)}
-          onOpenDashboard={() => {
-            setView('dashboard');
-            window.scrollTo({ top: 0, behavior: 'auto' });
-          }}
+          onOpenDashboard={() => navigate('dashboard')}
         />
       )}
 

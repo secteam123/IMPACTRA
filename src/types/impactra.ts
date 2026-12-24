@@ -1,6 +1,56 @@
 export type PlanId = 'magnate' | 'tycoon';
 export type WithdrawalStatus = 'pending' | 'approved' | 'paid' | 'failed' | 'rejected';
 
+export type AdminPermission =
+  | 'password_reset'
+  | 'receipts'
+  | 'tasks'
+  | 'users_view'
+  | 'users_manage'
+  | 'withdrawals'
+  | 'settings';
+
+export type AdminRole = 'super_admin' | 'sub_admin';
+
+export type WhatsAppAccessMode = 'paid_only' | 'receipt_submitted' | 'all_users';
+
+export interface WhatsAppAccessState {
+  configured: boolean;
+  unlocked: boolean;
+  accessMode: WhatsAppAccessMode;
+  url: string | null;
+  reason: 'unlocked' | 'payment_required' | 'receipt_required' | 'not_configured';
+}
+
+export interface AdminProfile {
+  id: string;
+  username: string;
+  label: string;
+  email: string | null;
+  phone: string | null;
+  role: AdminRole;
+  permissions: AdminPermission[];
+  isActive: boolean;
+  tokenVersion?: number;
+  lastLoginAt: string | null;
+  createdBy?: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorId: string;
+  actorIdentifier: string;
+  actorRole: string;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  targetLabel: string | null;
+  details: string | null;
+  createdAt: string;
+}
+
 export interface PlanSpec {
   id: string;
   name: string;
@@ -86,6 +136,9 @@ export interface MemberProfile {
   plan: PlanId;
   planName: string;
   status: 'pending' | 'active';
+  isActive?: boolean;
+  paymentStatus?: 'paid' | 'unpaid';
+  paystackReference?: string;
   walletBalance: number;
   totalEarned: number;
   foodStreak: number;
@@ -97,6 +150,8 @@ export interface MemberProfile {
   withdrawals: WithdrawalRecord[];
   activity: WalletActivity[];
   depositComments: DepositComment[];
+  whatsappGroup?: WhatsAppAccessState;
   activatedAt: string | null;
+  passportResetAt?: string | null;
   planDetails: PlanSpec;
 }

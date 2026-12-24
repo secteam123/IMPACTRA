@@ -1,26 +1,26 @@
 import {
-  DEFAULT_MIN_WITHDRAWAL_NAIRA,
   PLANS,
+  getAllPlans,
+  getMinWithdrawalNaira,
   getPaystackMode,
   getPaystackSecretKey,
   getSafeWhatsAppGroupUrl,
-} from '../_lib.js';
+  getWhatsAppAccessMode,
+  isJwtSecretConfigured,
+  isPersistentDatabaseConfigured,
+  jsonResponse,
+} from '../_store.js';
 
 export async function GET() {
-  const secretKey = getPaystackSecretKey();
-
-  return Response.json(
-    {
-      paystackConfigured: Boolean(secretKey),
-      paystackMode: getPaystackMode(secretKey),
-      whatsappGroupConfigured: Boolean(getSafeWhatsAppGroupUrl()),
-      minWithdrawalNaira: DEFAULT_MIN_WITHDRAWAL_NAIRA,
-      plans: PLANS,
-      allPlans: [
-        { ...PLANS.magnate, isDefault: true },
-        { ...PLANS.tycoon, isDefault: true },
-      ],
-    },
-    { status: 200 },
-  );
+  return jsonResponse({
+    paystackConfigured: Boolean(getPaystackSecretKey()),
+    paystackMode: getPaystackMode(),
+    jwtSecretConfigured: isJwtSecretConfigured(),
+    whatsappGroupConfigured: Boolean(getSafeWhatsAppGroupUrl()),
+    whatsappAccessMode: getWhatsAppAccessMode(),
+    minWithdrawalNaira: getMinWithdrawalNaira(),
+    persistentDatabaseConfigured: isPersistentDatabaseConfigured(),
+    plans: PLANS,
+    allPlans: getAllPlans(),
+  });
 }
