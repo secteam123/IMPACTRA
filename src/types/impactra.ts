@@ -97,7 +97,7 @@ export interface WithdrawalRecord {
   accountName: string;
   amount: number;
   status: WithdrawalStatus;
-  paystackTransferCode?: string | null;
+  movantraTransferCode?: string | null;
   approvedAt?: string | null;
   paidAt?: string | null;
   rejectedAt?: string | null;
@@ -138,7 +138,7 @@ export interface MemberProfile {
   status: 'pending' | 'active';
   isActive?: boolean;
   paymentStatus?: 'paid' | 'unpaid';
-  paystackReference?: string;
+  movantraReference?: string;
   walletBalance: number;
   totalEarned: number;
   foodStreak: number;

@@ -37,7 +37,7 @@ export default function App() {
   const [member, setMember] = useState<MemberProfile | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminCookieAuthed, setAdminCookieAuthed] = useState(false);
-  const [paystackConfigured, setPaystackConfigured] = useState(true);
+  const [movantraConfigured, setMovantraConfigured] = useState(true);
   const [busy, setBusy] = useState(false);
   const [verifyBanner, setVerifyBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -70,9 +70,9 @@ export default function App() {
   useEffect(() => {
     fetch(API.configStatus, { credentials: 'include', cache: 'no-store' })
       .then((res) => res.json())
-      .then((data: { paystackConfigured?: boolean }) => {
-        if (typeof data.paystackConfigured === 'boolean') {
-          setPaystackConfigured(data.paystackConfigured);
+      .then((data: { movantraConfigured?: boolean }) => {
+        if (typeof data.movantraConfigured === 'boolean') {
+          setMovantraConfigured(data.movantraConfigured);
         }
       })
       .catch(() => {
@@ -102,14 +102,14 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Verify Paystack return callback reference if present in URL
+  // Verify Movantra Pay return callback reference if present in URL
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const ref = params.get('paystack_ref') || params.get('reference');
+    const ref = params.get('movantra_ref') || params.get('reference') || params.get('tx_ref');
     if (!ref) return;
 
     setBusy(true);
-    fetch(API.paystackVerify(ref), { credentials: 'include', cache: 'no-store' })
+    fetch(API.movantraVerify(ref), { credentials: 'include', cache: 'no-store' })
       .then(async (res) => {
         const data = (await res.json()) as {
           verified?: boolean;
@@ -135,7 +135,7 @@ export default function App() {
       .catch(() => {
         setVerifyBanner({
           kind: 'err',
-          text: 'Unable to verify Paystack payment right now.',
+          text: 'Unable to verify Movantra payment right now.',
         });
       })
       .finally(() => {
@@ -244,7 +244,7 @@ export default function App() {
         <AuthPages
           mode="login"
           initialPlan={selectedPlan}
-          paystackConfigured={paystackConfigured}
+          movantraConfigured={movantraConfigured}
           onSwitchMode={(next) => navigate(next)}
           onBackHome={handleBackHome}
           onAuthenticated={handleAuthenticated}
@@ -256,7 +256,7 @@ export default function App() {
         <AuthPages
           mode={view}
           initialPlan={selectedPlan}
-          paystackConfigured={paystackConfigured}
+          movantraConfigured={movantraConfigured}
           onSwitchMode={(next) => navigate(next)}
           onBackHome={handleBackHome}
           onAuthenticated={handleAuthenticated}

@@ -34,7 +34,7 @@ const FAQS = [
   },
   {
     q: 'How do I pay?',
-    a: 'After the form, a one-time Paystack bank account number is generated on your screen. Transfer the exact amount, upload your payment receipt to unlock the WhatsApp group, and admin approves your balance.',
+    a: 'After the form, a one-time Movantra Pay bank account number is generated on your screen. Transfer the exact amount, upload your payment receipt to unlock the WhatsApp group, and admin approves your balance.',
   },
   {
     q: 'What is the difference between the two plans?',
@@ -561,7 +561,7 @@ export function LandingPage({
               </div>
               <h3 className="mt-4 text-lg font-extrabold text-primary">Pay to the account shown</h3>
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-                Your one-time Paystack account number appears right away. Transfer the exact amount from any bank app.
+                Your one-time Movantra Pay account number appears right away. Transfer the exact amount from any bank app.
               </p>
             </li>
 

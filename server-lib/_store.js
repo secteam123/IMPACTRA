@@ -284,16 +284,12 @@ export function appendAuditLog(entry) {
   if (store.auditLogs.length > 500) store.auditLogs.length = 500;
 }
 
-export function getPaystackSecretKey() {
-  return (process.env.PAYSTACK_SECRET_KEY || '').trim();
-}
-
-export function getPaystackMode(secretKey = getPaystackSecretKey()) {
-  if (!secretKey) return 'unconfigured';
-  if (secretKey.startsWith('sk_live_')) return 'live';
-  if (secretKey.startsWith('sk_test_')) return 'test';
-  return 'configured';
-}
+export {
+  getMovantraMode,
+  getMovantraPublicKey,
+  getMovantraSecretKey,
+  getMovantraWebhookSecret,
+} from './_movantra.js';
 
 export function resolvePlan(raw) {
   if (typeof raw !== 'string') return null;
@@ -756,7 +752,7 @@ export function createMemberSessionToken(member) {
     phone: member.phone,
     plan: member.plan,
     status: member.status,
-    ref: member.paystackReference || '',
+    ref: member.movantraReference || '',
   });
 }
 
@@ -817,7 +813,7 @@ export function getAuthenticatedMember(request) {
     status: payload.status === 'active' ? 'active' : 'pending',
     isActive: true,
     tokenVersion: Number(payload.tv || 1),
-    paystackReference: String(payload.ref || ''),
+    movantraReference: String(payload.ref || ''),
     walletBalance: 0,
     foodStreak: 0,
     lastMealAt: null,
@@ -1025,7 +1021,7 @@ export function sanitizeMember(member) {
     status: member.status === 'active' ? 'active' : 'pending',
     isActive: member.isActive !== false,
     paymentStatus: member.status === 'active' ? 'paid' : 'unpaid',
-    paystackReference: member.paystackReference || '',
+    movantraReference: member.movantraReference || '',
     walletBalance: Number(member.walletBalance || 0),
     totalEarned,
     foodStreak: Number(member.foodStreak || 0),

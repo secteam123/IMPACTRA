@@ -71,7 +71,7 @@ interface AdminMemberItem {
 
 interface AdminOverview {
   admin?: AdminProfile;
-  paystackMode?: 'live' | 'test' | 'unconfigured';
+  movantraMode?: 'live' | 'test' | 'configured' | 'unconfigured';
   whatsappGroupUrl: string | null;
   whatsappSource: 'admin' | 'env' | 'none';
   whatsappAccessMode?: WhatsAppAccessMode;
@@ -790,13 +790,13 @@ export function AdminPage({
       if (!res.ok || !data.withdrawal) {
         setWdrFeedback({
           kind: 'err',
-          text: data.message || 'Paystack could not initiate payout. Withdrawal stays pending.',
+          text: data.message || 'Movantra Pay could not initiate payout. Withdrawal stays pending.',
         });
         return;
       }
       setWdrFeedback({
         kind: 'ok',
-        text: `Approved ₦${w.amount.toLocaleString()} for ${w.memberName}. Paystack pays within 1 hour.`,
+        text: `Approved ₦${w.amount.toLocaleString()} for ${w.memberName}. Movantra pays within 1 hour.`,
       });
       loadAdminData(adminToken);
     } catch {
@@ -1340,12 +1340,14 @@ export function AdminPage({
                     </span>
                   )}
                 </div>
-                {overview?.paystackMode === 'live' ? (
-                  <span className="rounded-full bg-leaf px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Paystack Live</span>
-                ) : overview?.paystackMode === 'test' ? (
-                  <span className="rounded-full bg-sun px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-primary">Paystack Test Key</span>
+                {overview?.movantraMode === 'live' ? (
+                  <span className="rounded-full bg-leaf px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Movantra Live</span>
+                ) : overview?.movantraMode === 'test' ? (
+                  <span className="rounded-full bg-sun px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-primary">Movantra Test Key</span>
+                ) : overview?.movantraMode === 'configured' ? (
+                  <span className="rounded-full bg-leaf px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Movantra Configured</span>
                 ) : (
-                  <span className="rounded-full bg-flame px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Paystack Key Missing</span>
+                  <span className="rounded-full bg-flame px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-white">Movantra Key Missing</span>
                 )}
               </div>
               <h1 className="mt-1 font-display text-3xl font-black text-white sm:text-4xl">Control Center</h1>
@@ -1535,7 +1537,7 @@ export function AdminPage({
             {tab === 'withdrawals' && hasPerm(currentAdmin, 'withdrawals') && (
               <section className="rounded-[1.85rem] border-2 border-primary bg-white p-6 shadow-[5px_5px_0_0_var(--primary)]">
                 <h2 className="font-display text-2xl font-black text-primary">Withdrawal Requests</h2>
-                <p className="text-xs text-muted-foreground">Approve to send via Paystack Transfer (pays within 1 hour), or reject & refund.</p>
+                <p className="text-xs text-muted-foreground">Approve to send via Movantra Transfer (pays within 1 hour), or reject & refund.</p>
                 {wdrFeedback && (
                   <div role="status" className={`mt-4 rounded-xl border-2 px-4 py-3 text-xs font-bold ${wdrFeedback.kind === 'ok' ? 'border-leaf bg-[#effaf1] text-primary' : 'border-flame bg-background text-flame'}`}>
                     {wdrFeedback.text}

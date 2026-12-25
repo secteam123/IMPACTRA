@@ -49,7 +49,6 @@ export async function POST(request) {
       ? body.senderNote.replace(/[\r\n\0]/g, ' ').trim().slice(0, 120)
       : '';
 
-  // Allow either a signed pendingToken (signup flow) OR an authenticated member session (dashboard upload!)
   let memberId = null;
   let memberRecord = null;
   let reference = referenceInput;
@@ -60,7 +59,8 @@ export async function POST(request) {
     memberId = authMember.member.id;
     memberRecord = authMember.member;
     if (!reference) {
-      reference = memberRecord.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+      reference =
+        memberRecord.movantraReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
     }
   } else if (pendingToken) {
     const pendingPayload = verifyToken('pending-payment', pendingToken);
@@ -80,7 +80,7 @@ export async function POST(request) {
       phone: pendingPayload.phone,
       plan: pendingPayload.plan,
       status: 'pending',
-      paystackReference: reference,
+      movantraReference: reference,
       walletBalance: 0,
       foodStreak: 0,
       lastMealAt: null,

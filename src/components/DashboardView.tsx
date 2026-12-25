@@ -254,11 +254,11 @@ export function DashboardView({
     }
   }, [authHeaders]);
 
-  const handleRetryPaystack = async () => {
+  const handleRetryMovantra = async () => {
     setPendingPayNote(null);
     setRetryPayLoading(true);
     try {
-      const res = await fetch(API.paystackInitialize, {
+      const res = await fetch(API.movantraInitialize, {
         method: 'POST',
         credentials: 'include',
         cache: 'no-store',
@@ -277,7 +277,7 @@ export function DashboardView({
       if (!res.ok || !data.accountNumber || !data.reference) {
         setPendingPayNote({
           kind: 'err',
-          text: data.message || 'Paystack virtual account is unavailable right now. You can upload a receipt after transferring manually.',
+          text: data.message || 'Movantra virtual account is unavailable right now. You can upload a receipt after transferring manually.',
         });
         return;
       }
@@ -285,7 +285,7 @@ export function DashboardView({
         reference: data.reference,
         accountNumber: data.accountNumber,
         accountName: data.accountName || 'IMPACTRA NETWORK',
-        bankName: data.bankName || 'Paystack Virtual Bank',
+        bankName: data.bankName || 'Movantra Virtual Bank',
         amountNaira: data.amountNaira || member.planDetails.amountNaira,
         planName: data.planName || member.planName,
       });
@@ -294,7 +294,7 @@ export function DashboardView({
         text: 'Transfer account generated! Send the exact amount, then upload your receipt below.',
       });
     } catch {
-      setPendingPayNote({ kind: 'err', text: 'Could not reach Paystack right now. Please try again.' });
+      setPendingPayNote({ kind: 'err', text: 'Could not reach Movantra Pay right now. Please try again.' });
     } finally {
       setRetryPayLoading(false);
     }
@@ -310,13 +310,13 @@ export function DashboardView({
     setUploadingPendingReceipt(true);
     try {
       const fileBase64 = await readFileAsBase64(pendingReceiptFile);
-      const res = await fetch(API.paystackUploadReceipt, {
+      const res = await fetch(API.movantraUploadReceipt, {
         method: 'POST',
         credentials: 'include',
         cache: 'no-store',
         headers: authHeaders(true),
         body: JSON.stringify({
-          reference: pendingAccount?.reference || member.paystackReference || '',
+          reference: pendingAccount?.reference || member.movantraReference || '',
           fileName: pendingReceiptFile.name,
           mimeType: pendingReceiptFile.type.toLowerCase(),
           fileBase64,
@@ -581,7 +581,7 @@ export function DashboardView({
       setAccountNumber('');
       setWithdrawMsg({
         kind: 'ok',
-        text: `Withdrawal of ₦${(data.withdrawal?.amount || 0).toLocaleString()} is pending review (24–48 hrs). Once approved by admin, Paystack pays within 1 hour.`,
+        text: `Withdrawal of ₦${(data.withdrawal?.amount || 0).toLocaleString()} is pending review (24–48 hrs). Once approved by admin, Movantra pays within 1 hour.`,
       });
     } catch {
       setWithdrawMsg({ kind: 'err', text: 'Network error. Please try again.' });
@@ -735,7 +735,7 @@ export function DashboardView({
                 </div>
 
                 <p className="text-primary/90">
-                  Paid tasks and withdrawals stay locked until your payment is confirmed or approved by admin. Complete payment with Paystack or upload your transfer receipt below:
+                  Paid tasks and withdrawals stay locked until your payment is confirmed or approved by admin. Complete payment with Movantra Pay or upload your transfer receipt below:
                 </p>
 
                 {pendingPayNote && (
@@ -754,11 +754,11 @@ export function DashboardView({
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={handleRetryPaystack}
+                    onClick={handleRetryMovantra}
                     disabled={retryPayLoading}
                     className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-primary px-4 text-xs font-extrabold text-white hover:brightness-110 disabled:opacity-60"
                   >
-                    {retryPayLoading ? 'Connecting Paystack...' : 'Pay / Get transfer account'}
+                    {retryPayLoading ? 'Connecting Movantra...' : 'Pay / Get transfer account'}
                   </button>
                   {unlockedWhatsappUrl && (
                     <a
@@ -1351,7 +1351,7 @@ export function DashboardView({
                         )}
                         {item.status === 'pending' && (
                           <p className="text-[11px] font-medium text-muted-foreground">
-                            Withdrawals take 24–48 hrs. Once approved, Paystack pays within 1 hr.
+                            Withdrawals take 24–48 hrs. Once approved, Movantra pays within 1 hr.
                           </p>
                         )}
                       </div>
@@ -1662,7 +1662,7 @@ export function DashboardView({
             </div>
 
             <div className="mt-3 rounded-xl border border-[#ead9a2] bg-[#fff3cf] px-3.5 py-2.5 text-[11px] leading-relaxed text-primary">
-              Withdrawals stay <strong>Pending</strong> in History while reviewed (<strong>24 to 48 hours</strong>). Once approved by admin, <strong>Paystack pays within 1 hour</strong>.
+              Withdrawals stay <strong>Pending</strong> in History while reviewed (<strong>24 to 48 hours</strong>). Once approved by admin, <strong>Movantra pays within 1 hour</strong>.
             </div>
 
             {withdrawMsg && (

@@ -110,13 +110,13 @@ export async function POST(request) {
     amount,
     idempotencyKey: idempotencyKeyRaw || null,
     status: 'pending',
-    paystackTransferCode: null,
-    paystackReference: reference,
+    movantraTransferCode: null,
+    movantraReference: reference,
     approvedAt: null,
     paidAt: null,
     rejectedAt: null,
     refunded: false,
-    note: 'Pending review (24–48 hrs) · Paystack pays within 1 hr after approval',
+    note: 'Pending review (24–48 hrs) · Movantra pays within 1 hr after approval',
     createdAt: now,
   };
 

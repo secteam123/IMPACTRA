@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
 import {
+  extractVirtualAccount,
+  getMovantraEndpoint,
+  getMovantraSecretKey,
+  movantraRequest,
+} from '../../_movantra.js';
+import {
   EMAIL_RE,
   JwtSecretConfigError,
   PLANS,
@@ -8,7 +14,6 @@ import {
   buildSetCookie,
   createMemberSessionToken,
   getAuthenticatedMember,
-  getPaystackSecretKey,
   getStore,
   hashPassword,
   isReservedAdminUsername,
@@ -57,9 +62,9 @@ export async function POST(request) {
     );
   }
   const spec = PLANS[plan];
-  const secretKey = getPaystackSecretKey();
+  const secretKey = getMovantraSecretKey();
 
-  // Standard Paystack Checkout mode (when callback_url / mode: 'checkout' requested directly)
+  // Optional hosted checkout mode
   const isStandardCheckout =
     body.mode === 'checkout' ||
     (typeof body.callback_url === 'string' && !body.fullName && !body.password && !existingAuth);
@@ -69,8 +74,8 @@ export async function POST(request) {
       return jsonResponse(
         {
           status: false,
-          error: 'PAYSTACK_NOT_CONFIGURED',
-          message: 'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY in Vercel Environment Variables.',
+          error: 'MOVANTRA_NOT_CONFIGURED',
+          message: 'Movantra Pay is not configured yet. Add MOVANTRA_SECRET_KEY in Vercel Environment Variables.',
         },
         { status: 500 },
       );
@@ -88,6 +93,7 @@ export async function POST(request) {
       email,
       amount: spec.amountKobo,
       currency: 'NGN',
+      reference: `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`,
       metadata: { ...rawMetadata, plan, plan_name: spec.name },
     };
 
@@ -102,20 +108,23 @@ export async function POST(request) {
     }
 
     try {
-      const response = await fetch('https://api.paystack.co/transaction/initialize', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await response.json();
-      return Response.json(data, { status: response.status });
+      const checkoutPath = getMovantraEndpoint('MOVANTRA_CHECKOUT_PATH', '/checkout/initialize');
+      const result = await movantraRequest(checkoutPath, { method: 'POST', body: payload });
+      if (!result.ok) {
+        return jsonResponse(
+          {
+            status: false,
+            error: 'MOVANTRA_CHECKOUT_FAILED',
+            message: result.message || 'Movantra Pay could not initialize checkout right now.',
+          },
+          { status: result.status >= 400 && result.status < 600 ? result.status : 502 },
+        );
+      }
+      return jsonResponse(result.data || { status: true }, { status: 200 });
     } catch {
       return jsonResponse(
-        { status: false, message: 'Server error while connecting to Paystack' },
-        { status: 500 },
+        { status: false, error: 'MOVANTRA_NETWORK_ERROR', message: 'Server error while connecting to Movantra Pay.' },
+        { status: 502 },
       );
     }
   }
@@ -126,16 +135,16 @@ export async function POST(request) {
   let shouldSetSessionCookie = false;
 
   if (existingAuth && !body.password) {
-    // Existing unpaid/pending user retrying Paystack payment directly from their dashboard
+    // Existing unpaid/pending user retrying Movantra payment directly from their dashboard
     member = existingAuth.member;
     member.plan = plan;
     reference = `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
-    member.paystackReference = reference;
+    member.movantraReference = reference;
     store.members[member.id] = member;
     if (member.email) store.memberIdByEmail[member.email.toLowerCase()] = member.id;
     if (member.username) store.memberIdByUsername[member.username.toLowerCase()] = member.id;
   } else {
-    // Full signup path: create and save unpaid member account BEFORE connecting to Paystack
+    // Full signup path: create and save unpaid member account BEFORE connecting to Movantra Pay
     const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
     const usernameRaw = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -227,7 +236,7 @@ export async function POST(request) {
       plan,
       status: 'pending',
       paymentStatus: 'unpaid',
-      paystackReference: reference,
+      movantraReference: reference,
       walletBalance: existing?.walletBalance || 0,
       foodStreak: existing?.foodStreak || 0,
       lastMealAt: existing?.lastMealAt || null,
@@ -280,13 +289,13 @@ export async function POST(request) {
       {
         status: false,
         accountCreated: true,
-        error: 'PAYSTACK_NOT_CONFIGURED',
+        error: 'MOVANTRA_NOT_CONFIGURED',
         reference,
         pendingToken,
         sessionToken,
         member: sanitized,
         message:
-          'Your account has been created with Payment Pending! Paystack is not configured yet — you can open your dashboard or log in anytime while waiting for admin approval.',
+          'Your account has been created with Payment Pending! Movantra Pay is not configured yet — you can open your dashboard or log in anytime while waiting for admin approval.',
       },
       { status: 500, headers: responseHeaders },
     );
@@ -295,19 +304,22 @@ export async function POST(request) {
   const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
   try {
-    const paystackRes = await fetch('https://api.paystack.co/charge', {
+    const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const result = await movantraRequest(vaPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email: member.email,
+      body: {
+        type: 'dynamic',
+        account_type: 'dynamic',
         amount: spec.amountKobo,
         currency: 'NGN',
         reference,
-        bank_transfer: {
-          account_expires_at: expiresAt,
+        expires_at: expiresAt,
+        email: member.email,
+        account_name: member.fullName,
+        customer: {
+          name: member.fullName,
+          email: member.email,
+          phone: member.phone,
         },
         metadata: {
           member_id: member.id,
@@ -317,33 +329,31 @@ export async function POST(request) {
           plan,
           plan_name: spec.name,
         },
-      }),
+      },
     });
 
-    const data = await paystackRes.json();
-    const tx = data?.data;
-
-    if (!paystackRes.ok || !data?.status || !tx?.account_number) {
+    const va = result.ok ? extractVirtualAccount(result.data, reference, expiresAt) : null;
+    if (!result.ok || !va) {
       return jsonResponse(
         {
           status: false,
           accountCreated: true,
-          error: 'PAYSTACK_TRANSFER_FAILED',
+          error: 'MOVANTRA_TRANSFER_FAILED',
           reference,
           pendingToken,
           sessionToken,
           member: sanitized,
           message:
-            data?.message ||
-            'Your account was created, but Paystack could not generate a bank transfer account right now. You can open your dashboard or retry payment later.',
+            result.message ||
+            'Your account was created, but Movantra Pay could not generate a bank transfer account right now. You can open your dashboard or retry payment later.',
         },
-        { status: paystackRes.ok ? 502 : paystackRes.status, headers: responseHeaders },
+        { status: result.httpOk ? 502 : result.status || 502, headers: responseHeaders },
       );
     }
 
-    const finalReference = tx.reference || reference;
+    const finalReference = va.reference || reference;
     if (finalReference !== reference) {
-      member.paystackReference = finalReference;
+      member.movantraReference = finalReference;
       store.payments[finalReference] = {
         reference: finalReference,
         memberId: member.id,
@@ -380,11 +390,11 @@ export async function POST(request) {
         member: sanitizeMember(member),
         plan,
         firstName: member.fullName.split(/\s+/)[0] || member.fullName,
-        accountNumber: tx.account_number,
-        accountName: tx.account_name || 'IMPACTRA NETWORK',
-        bankName: tx.bank?.name || 'Paystack Virtual Bank',
-        expiresAt: tx.account_expires_at || expiresAt,
-        displayText: tx.display_text || 'Send the exact amount to the account number shown.',
+        accountNumber: va.accountNumber,
+        accountName: va.accountName,
+        bankName: va.bankName,
+        expiresAt: va.expiresAt,
+        displayText: va.displayText,
         amountNaira: spec.amountNaira,
         planName: spec.name,
       },
@@ -395,15 +405,15 @@ export async function POST(request) {
       {
         status: false,
         accountCreated: true,
-        error: 'PAYSTACK_NETWORK_ERROR',
+        error: 'MOVANTRA_NETWORK_ERROR',
         reference,
         pendingToken,
         sessionToken,
         member: sanitized,
         message:
-          'Your account was created, but we could not reach Paystack right now. You can open your dashboard or retry payment anytime.',
+          'Your account was created, but we could not reach Movantra Pay right now. You can open your dashboard or retry payment anytime.',
       },
-      { status: 500, headers: responseHeaders },
+      { status: 502, headers: responseHeaders },
     );
   }
 }

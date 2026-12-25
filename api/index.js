@@ -15,11 +15,11 @@ import * as authLogoutRoute from '../server-lib/routes/auth/logout.js';
 import * as meRoute from '../server-lib/routes/me.js';
 import * as jobsRoute from '../server-lib/routes/jobs.js';
 
-import * as paystackInitializeRoute from '../server-lib/routes/paystack/initialize.js';
-import * as paystackSwitchPlanRoute from '../server-lib/routes/paystack/switch-plan.js';
-import * as paystackUploadReceiptRoute from '../server-lib/routes/paystack/upload-receipt.js';
-import * as paystackVerifyRoute from '../server-lib/routes/paystack/verify/[reference].js';
-import * as paystackWebhookRoute from '../server-lib/routes/paystack/webhook.js';
+import * as movantraInitializeRoute from '../server-lib/routes/movantra/initialize.js';
+import * as movantraSwitchPlanRoute from '../server-lib/routes/movantra/switch-plan.js';
+import * as movantraUploadReceiptRoute from '../server-lib/routes/movantra/upload-receipt.js';
+import * as movantraVerifyRoute from '../server-lib/routes/movantra/verify/[reference].js';
+import * as movantraWebhookRoute from '../server-lib/routes/movantra/webhook.js';
 
 import * as tasksPostMealRoute from '../server-lib/routes/tasks/post-meal.js';
 import * as tasksClaimStreakRoute from '../server-lib/routes/tasks/claim-streak.js';
@@ -69,10 +69,10 @@ const STATIC_ROUTES = new Map([
   ['auth/logout', authLogoutRoute],
   ['me', meRoute],
   ['jobs', jobsRoute],
-  ['paystack/initialize', paystackInitializeRoute],
-  ['paystack/switch-plan', paystackSwitchPlanRoute],
-  ['paystack/upload-receipt', paystackUploadReceiptRoute],
-  ['paystack/webhook', paystackWebhookRoute],
+  ['movantra/initialize', movantraInitializeRoute],
+  ['movantra/switch-plan', movantraSwitchPlanRoute],
+  ['movantra/upload-receipt', movantraUploadReceiptRoute],
+  ['movantra/webhook', movantraWebhookRoute],
   ['tasks/post-meal', tasksPostMealRoute],
   ['tasks/claim-streak', tasksClaimStreakRoute],
   ['withdrawals', withdrawalsRoute],
@@ -95,7 +95,7 @@ const STATIC_ROUTES = new Map([
 
 // Order matters: more specific sub-routes before /:id catch-all routes.
 const DYNAMIC_ROUTES = [
-  { pattern: /^paystack\/verify\/([^/]+)$/, mod: paystackVerifyRoute },
+  { pattern: /^movantra\/verify\/([^/]+)$/, mod: movantraVerifyRoute },
   { pattern: /^tasks\/complete-job\/([^/]+)$/, mod: tasksCompleteJobRoute },
   { pattern: /^admin\/members\/([^/]+)\/credit$/, mod: adminMemberCreditRoute },
   { pattern: /^admin\/members\/([^/]+)\/reset-password$/, mod: adminMemberResetPasswordRoute },
@@ -165,7 +165,7 @@ async function buildForwardRequest(request, rebuiltUrl) {
     headers: new Headers(request.headers),
   };
   if (hasBody) {
-    // Preserve exact raw bytes so Paystack HMAC-SHA512 webhook signature verification stays intact
+    // Preserve exact raw bytes so Movantra HMAC webhook signature verification stays intact
     init.body = await request.arrayBuffer();
   }
   return new Request(rebuiltUrl, init);

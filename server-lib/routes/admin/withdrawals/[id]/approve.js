@@ -1,6 +1,11 @@
 import {
+  extractTransferResult,
+  getMovantraEndpoint,
+  getMovantraSecretKey,
+  movantraRequest,
+} from '../../../../_movantra.js';
+import {
   appendAuditLog,
-  getPaystackSecretKey,
   getStore,
   jsonResponse,
   requireAdminPermission,
@@ -26,68 +31,59 @@ export async function POST(request) {
     return jsonResponse({ error: 'NOT_FOUND', message: 'Withdrawal not found.' }, { status: 404 });
   }
   if (w.status !== 'pending') {
-    return jsonResponse({ error: 'INVALID_STATUS', message: 'Only pending withdrawals can be approved.' }, { status: 400 });
+    return jsonResponse(
+      { error: 'INVALID_STATUS', message: 'Only pending withdrawals can be approved.' },
+      { status: 400 },
+    );
   }
 
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+  if (!getMovantraSecretKey()) {
     return jsonResponse(
-      { error: 'PAYSTACK_NOT_CONFIGURED', message: 'PAYSTACK_SECRET_KEY is not configured in Vercel.' },
+      {
+        error: 'MOVANTRA_NOT_CONFIGURED',
+        message: 'MOVANTRA_SECRET_KEY is not configured in Vercel Environment Variables.',
+      },
       { status: 500 },
     );
   }
 
   try {
-    const recRes = await fetch('https://api.paystack.co/transferrecipient', {
+    const transferPath = getMovantraEndpoint('MOVANTRA_TRANSFER_PATH', '/transfers');
+    const trResult = await movantraRequest(transferPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        type: 'nuban',
-        name: w.accountName,
-        account_number: w.accountNumber,
-        bank_code: w.bankCode,
-        currency: 'NGN',
-      }),
-    });
-    const recData = await recRes.json();
-    const recipientCode = recData?.data?.recipient_code;
-    if (!recRes.ok || !recData?.status || !recipientCode) {
-      return jsonResponse(
-        { error: 'RECIPIENT_FAILED', message: recData?.message || 'Paystack could not verify the bank recipient.' },
-        { status: 502 },
-      );
-    }
-
-    const trRes = await fetch('https://api.paystack.co/transfer', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        source: 'balance',
+      body: {
         amount: Math.floor(Number(w.amount) * 100),
-        recipient: recipientCode,
-        reference: w.paystackReference,
+        currency: 'NGN',
+        bank_code: w.bankCode,
+        account_number: w.accountNumber,
+        account_name: w.accountName,
+        reference: w.movantraReference,
         reason: `Impactra payout for ${w.memberName}`,
-      }),
+        narration: `Impactra payout for ${w.memberName}`,
+      },
     });
-    const trData = await trRes.json();
-    if (!trRes.ok || !trData?.status) {
+
+    if (!trResult.ok) {
       return jsonResponse(
-        { error: 'TRANSFER_FAILED', message: trData?.message || 'Paystack could not initiate payout.' },
-        { status: 502 },
+        {
+          error: 'TRANSFER_FAILED',
+          message:
+            trResult.message ||
+            'Movantra Pay could not initiate payout. Confirm transfers are enabled and your Movantra balance is funded.',
+        },
+        { status: trResult.status >= 400 && trResult.status < 600 ? trResult.status : 502 },
       );
     }
 
-    w.status = trData?.data?.status === 'success' ? 'paid' : 'approved';
+    const parsedTransfer = extractTransferResult(trResult.data);
+    w.status = parsedTransfer.paid ? 'paid' : 'approved';
     w.approvedAt = new Date().toISOString();
     if (w.status === 'paid') w.paidAt = w.approvedAt;
-    w.paystackTransferCode = trData?.data?.transfer_code || null;
-    w.note = w.status === 'paid' ? 'Paid via Paystack transfer' : 'Approved · Paystack pays within 1 hour';
+    w.movantraTransferCode = parsedTransfer.transferCode;
+    w.note =
+      w.status === 'paid'
+        ? 'Paid via Movantra transfer'
+        : 'Approved · Movantra pays within 1 hour';
 
     const member = store.members[w.memberId];
     if (member) syncWithdrawalActivityStatus(member, w.id, w.status);
@@ -97,12 +93,15 @@ export async function POST(request) {
       targetType: 'withdrawal',
       targetId: w.id,
       targetLabel: w.memberName || w.memberEmail,
-      details: `Approved ₦${Number(w.amount || 0).toLocaleString()} withdrawal (${w.status}).`,
+      details: `Approved ₦${Number(w.amount || 0).toLocaleString()} withdrawal (${w.status}) via Movantra.`,
     });
     saveStore();
 
     return jsonResponse({ ok: true, withdrawal: w });
   } catch {
-    return jsonResponse({ error: 'PAYSTACK_ERROR', message: 'Unable to reach Paystack right now.' }, { status: 502 });
+    return jsonResponse(
+      { error: 'MOVANTRA_ERROR', message: 'Unable to reach Movantra Pay right now.' },
+      { status: 502 },
+    );
   }
 }

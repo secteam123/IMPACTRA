@@ -28,12 +28,12 @@ export const API = {
   me: '/api/me',
   jobs: '/api/jobs',
 
-  // Paystack payments & receipts
-  paystackInitialize: '/api/paystack/initialize',
-  paystackSwitchPlan: '/api/paystack/switch-plan',
-  paystackVerify: (reference: string) => `/api/paystack/verify/${encodeURIComponent(reference)}`,
-  paystackWebhook: '/api/paystack/webhook',
-  paystackUploadReceipt: '/api/paystack/upload-receipt',
+  // Movantra Pay payments & receipts
+  movantraInitialize: '/api/movantra/initialize',
+  movantraSwitchPlan: '/api/movantra/switch-plan',
+  movantraVerify: (reference: string) => `/api/movantra/verify/${encodeURIComponent(reference)}`,
+  movantraWebhook: '/api/movantra/webhook',
+  movantraUploadReceipt: '/api/movantra/upload-receipt',
 
   // Member tasks & withdrawals
   tasksPostMeal: '/api/tasks/post-meal',

@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
 import {
+  extractVirtualAccount,
+  getMovantraEndpoint,
+  getMovantraSecretKey,
+  movantraRequest,
+} from '../../_movantra.js';
+import {
   JwtSecretConfigError,
   PLANS,
-  getPaystackSecretKey,
   getStore,
   jsonResponse,
   jwtConfigErrorResponse,
@@ -21,10 +26,13 @@ export async function POST(request) {
     if (err instanceof JwtSecretConfigError) return jwtConfigErrorResponse(err);
     throw err;
   }
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+  if (!getMovantraSecretKey()) {
     return jsonResponse(
-      { status: false, error: 'PAYSTACK_NOT_CONFIGURED', message: 'Paystack is not configured on the server.' },
+      {
+        status: false,
+        error: 'MOVANTRA_NOT_CONFIGURED',
+        message: 'Movantra Pay is not configured on the server.',
+      },
       { status: 500 },
     );
   }
@@ -60,18 +68,23 @@ export async function POST(request) {
   const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
   try {
-    const paystackRes = await fetch('https://api.paystack.co/charge', {
+    const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const result = await movantraRequest(vaPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email: session.email,
+      body: {
+        type: 'dynamic',
+        account_type: 'dynamic',
         amount: spec.amountKobo,
         currency: 'NGN',
         reference,
-        bank_transfer: { account_expires_at: expiresAt },
+        expires_at: expiresAt,
+        email: session.email,
+        account_name: session.fullName || 'Member',
+        customer: {
+          name: session.fullName || 'Member',
+          email: session.email,
+          phone: session.phone || '',
+        },
         metadata: {
           member_id: session.memberId,
           full_name: session.fullName,
@@ -80,27 +93,27 @@ export async function POST(request) {
           plan,
           plan_name: spec.name,
         },
-      }),
+      },
     });
 
-    const data = await paystackRes.json();
-    const tx = data?.data;
-    if (!paystackRes.ok || !data?.status || !tx?.account_number) {
+    const va = result.ok ? extractVirtualAccount(result.data, reference, expiresAt) : null;
+    if (!result.ok || !va) {
       return jsonResponse(
         {
-          error: 'PAYSTACK_TRANSFER_FAILED',
-          message: data?.message || 'Could not generate a new Paystack account for the selected plan.',
+          error: 'MOVANTRA_TRANSFER_FAILED',
+          message:
+            result.message || 'Could not generate a new Movantra account for the selected plan.',
         },
-        { status: 502 },
+        { status: result.httpOk ? 502 : result.status || 502 },
       );
     }
 
-    const finalReference = tx.reference || reference;
+    const finalReference = va.reference || reference;
     const store = getStore();
     const member = store.members[session.memberId];
     if (member) {
       member.plan = plan;
-      member.paystackReference = finalReference;
+      member.movantraReference = finalReference;
     }
     store.payments[finalReference] = {
       reference: finalReference,
@@ -134,17 +147,17 @@ export async function POST(request) {
       pendingToken: nextPendingToken,
       plan,
       firstName: fullName.split(/\s+/)[0] || fullName,
-      accountNumber: tx.account_number,
-      accountName: tx.account_name || 'IMPACTRA NETWORK',
-      bankName: tx.bank?.name || 'Paystack Virtual Bank',
-      expiresAt: tx.account_expires_at || expiresAt,
-      displayText: tx.display_text || 'Send the exact amount to the account number shown.',
+      accountNumber: va.accountNumber,
+      accountName: va.accountName,
+      bankName: va.bankName,
+      expiresAt: va.expiresAt,
+      displayText: va.displayText,
       amountNaira: spec.amountNaira,
       planName: spec.name,
     });
   } catch {
     return jsonResponse(
-      { error: 'PAYSTACK_NETWORK_ERROR', message: 'Unable to reach Paystack right now.' },
+      { error: 'MOVANTRA_NETWORK_ERROR', message: 'Unable to reach Movantra Pay right now.' },
       { status: 502 },
     );
   }

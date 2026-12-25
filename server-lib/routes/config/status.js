@@ -2,8 +2,9 @@ import {
   PLANS,
   getAllPlans,
   getMinWithdrawalNaira,
-  getPaystackMode,
-  getPaystackSecretKey,
+  getMovantraMode,
+  getMovantraPublicKey,
+  getMovantraSecretKey,
   getSafeWhatsAppGroupUrl,
   getWhatsAppAccessMode,
   isJwtSecretConfigured,
@@ -13,8 +14,9 @@ import {
 
 export async function GET() {
   return jsonResponse({
-    paystackConfigured: Boolean(getPaystackSecretKey()),
-    paystackMode: getPaystackMode(),
+    movantraConfigured: Boolean(getMovantraSecretKey()),
+    movantraMode: getMovantraMode(),
+    movantraPublicKey: getMovantraPublicKey() || null,
     jwtSecretConfigured: isJwtSecretConfigured(),
     whatsappGroupConfigured: Boolean(getSafeWhatsAppGroupUrl()),
     whatsappAccessMode: getWhatsAppAccessMode(),

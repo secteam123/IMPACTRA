@@ -3,7 +3,7 @@ import {
   getAllPlans,
   getEffectiveWhatsAppGroup,
   getMinWithdrawalNaira,
-  getPaystackMode,
+  getMovantraMode,
   getStore,
   hasAdminPermission,
   jsonResponse,
@@ -25,7 +25,7 @@ export async function GET(request) {
 
   return jsonResponse({
     admin: auth.admin,
-    paystackMode: getPaystackMode(),
+    movantraMode: getMovantraMode(),
     whatsappGroupUrl: canSeeSettings ? wp.url : null,
     whatsappSource: wp.source,
     whatsappAccessMode: wp.accessMode,

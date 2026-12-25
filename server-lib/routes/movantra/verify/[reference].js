@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import {
+  extractVerificationResult,
+  getMovantraEndpoint,
+  getMovantraSecretKey,
+  movantraRequest,
+} from '../../../_movantra.js';
+import {
   JwtSecretConfigError,
   PLANS,
   REF_RE,
   USER_COOKIE_NAME,
   buildSetCookie,
   createMemberSessionToken,
-  getPaystackSecretKey,
   getStore,
   jsonResponse,
   jwtConfigErrorResponse,
@@ -17,13 +22,12 @@ import {
 } from '../../../_store.js';
 
 export async function GET(request) {
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+  if (!getMovantraSecretKey()) {
     return jsonResponse(
       {
         verified: false,
-        error: 'PAYSTACK_NOT_CONFIGURED',
-        message: 'Paystack secret key is missing on the server.',
+        error: 'MOVANTRA_NOT_CONFIGURED',
+        message: 'Movantra secret key is missing on the server.',
       },
       { status: 500 },
     );
@@ -46,32 +50,30 @@ export async function GET(request) {
   }
 
   try {
-    const verifyRes = await fetch(
-      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      },
+    const verifyPath = getMovantraEndpoint(
+      'MOVANTRA_VERIFY_PATH',
+      '/transactions/verify/{reference}',
     );
+    const result = await movantraRequest(verifyPath, {
+      method: 'GET',
+      params: { reference },
+    });
 
-    const payload = await verifyRes.json();
-    const tx = payload?.data;
-    const meta = tx?.metadata && typeof tx.metadata === 'object' ? tx.metadata : {};
-    const resolvedPlan = resolvePlan(meta.plan);
+    const tx = result.ok ? extractVerificationResult(result.data) : null;
+    const resolvedPlan = tx ? resolvePlan(tx.metadata?.plan) : null;
     const expectedAmount = resolvedPlan ? PLANS[resolvedPlan].amountKobo : null;
     const amountMatches =
-      expectedAmount !== null
-        ? tx?.amount === expectedAmount
-        : tx?.amount === PLANS.magnate.amountKobo || tx?.amount === PLANS.tycoon.amountKobo;
+      tx &&
+      (expectedAmount !== null
+        ? tx.amountKobo === expectedAmount
+        : tx.amountKobo === PLANS.magnate.amountKobo || tx.amountKobo === PLANS.tycoon.amountKobo);
 
     if (
-      !verifyRes.ok ||
-      !payload?.status ||
+      !result.ok ||
       !tx ||
-      tx.status !== 'success' ||
+      !tx.isSuccess ||
       tx.currency !== 'NGN' ||
-      tx.reference !== reference ||
+      (tx.reference && tx.reference !== reference) ||
       !amountMatches
     ) {
       return jsonResponse(
@@ -79,6 +81,7 @@ export async function GET(request) {
           verified: false,
           error: 'PAYMENT_NOT_CONFIRMED',
           message:
+            result.message ||
             'Payment has not been confirmed yet. If you just paid, please wait a moment and retry.',
         },
         { status: 402 },
@@ -86,7 +89,7 @@ export async function GET(request) {
     }
 
     const effectivePlan =
-      resolvedPlan || (tx.amount === PLANS.magnate.amountKobo ? 'magnate' : 'tycoon');
+      resolvedPlan || (tx.amountKobo === PLANS.magnate.amountKobo ? 'magnate' : 'tycoon');
     const store = getStore();
     const pendingPayment = store.payments[reference];
     let member = pendingPayment ? store.members[pendingPayment.memberId] : undefined;
@@ -96,7 +99,8 @@ export async function GET(request) {
     }
 
     if (!member) {
-      const email = typeof tx.customer?.email === 'string' ? tx.customer.email : '';
+      const email = tx.email || '';
+      const meta = tx.metadata || {};
       const fullName =
         typeof meta.full_name === 'string' && meta.full_name.trim()
           ? meta.full_name.trim()
@@ -121,7 +125,7 @@ export async function GET(request) {
         passwordHash: '',
         plan: effectivePlan,
         status: 'pending',
-        paystackReference: reference,
+        movantraReference: reference,
         walletBalance: 0,
         foodStreak: 0,
         lastMealAt: null,
@@ -141,10 +145,10 @@ export async function GET(request) {
     if (!alreadyLogged) {
       member.activity.unshift({
         id: `act_${crypto.randomBytes(6).toString('hex')}`,
-        label: `Payment Confirmed by Paystack (${reference})`,
+        label: `Payment Confirmed by Movantra (${reference})`,
         amount: 0,
         direction: 'credit',
-        adminComment: 'Payment received via Paystack. Waiting for admin review and wallet credit.',
+        adminComment: 'Payment received via Movantra Pay. Waiting for admin review and wallet credit.',
         createdAt: new Date().toISOString(),
       });
     }
@@ -166,8 +170,8 @@ export async function GET(request) {
     return jsonResponse(
       {
         verified: false,
-        error: 'PAYSTACK_VERIFY_ERROR',
-        message: 'Unable to verify payment with Paystack right now.',
+        error: 'MOVANTRA_VERIFY_ERROR',
+        message: 'Unable to verify payment with Movantra Pay right now.',
       },
       { status: 502 },
     );

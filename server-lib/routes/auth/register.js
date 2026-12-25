@@ -130,7 +130,7 @@ export async function POST(request) {
 
   const { salt, hash } = hashPassword(password);
   const memberId = existingId || `mem_${crypto.randomBytes(8).toString('hex')}`;
-  const reference = existing?.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+  const reference = existing?.movantraReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
 
   const member = {
     id: memberId,
@@ -145,7 +145,7 @@ export async function POST(request) {
     isActive: true,
     tokenVersion: Number(existing?.tokenVersion || 1),
     paymentStatus: 'unpaid',
-    paystackReference: reference,
+    movantraReference: reference,
     walletBalance: existing?.walletBalance || 0,
     foodStreak: existing?.foodStreak || 0,
     lastMealAt: existing?.lastMealAt || null,

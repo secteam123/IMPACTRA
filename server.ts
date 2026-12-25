@@ -89,8 +89,8 @@ interface WithdrawalRecord {
   accountName: string;
   amount: number;
   status: WithdrawalStatus;
-  paystackTransferCode: string | null;
-  paystackReference: string;
+  movantraTransferCode: string | null;
+  movantraReference: string;
   approvedAt: string | null;
   paidAt: string | null;
   rejectedAt: string | null;
@@ -120,7 +120,7 @@ interface MemberRecord {
   passwordHash: string;
   plan: PlanId;
   status: 'pending' | 'active';
-  paystackReference: string;
+  movantraReference: string;
   walletBalance: number;
   foodStreak: number;
   lastMealAt: string | null;
@@ -378,8 +378,8 @@ function loadStore(): void {
       for (const w of raw.withdrawals) {
         if (!w || typeof w.id !== 'string') continue;
         withdrawalsById.set(w.id, w);
-        if (w.paystackReference) withdrawalsByRef.set(w.paystackReference, w);
-        if (w.paystackTransferCode) withdrawalsByTransferCode.set(w.paystackTransferCode, w);
+        if (w.movantraReference) withdrawalsByRef.set(w.movantraReference, w);
+        if (w.movantraTransferCode) withdrawalsByTransferCode.set(w.movantraTransferCode, w);
       }
     }
     if (Array.isArray(raw.sessions)) {
@@ -425,11 +425,102 @@ function loadStore(): void {
 
 loadStore();
 
-function getPaystackMode(): 'live' | 'test' | 'unconfigured' {
-  const key = (process.env.PAYSTACK_SECRET_KEY || '').trim();
+function getMovantraSecretKey(): string {
+  return (process.env.MOVANTRA_SECRET_KEY || '').trim();
+}
+
+function getMovantraPublicKey(): string {
+  return (process.env.MOVANTRA_PUBLIC_KEY || '').trim();
+}
+
+function getMovantraWebhookSecret(): string {
+  return (process.env.MOVANTRA_WEBHOOK_SECRET || getMovantraSecretKey() || '').trim();
+}
+
+function getMovantraMode(): 'live' | 'test' | 'configured' | 'unconfigured' {
+  const key = getMovantraSecretKey();
   if (!key) return 'unconfigured';
-  if (key.startsWith('sk_live_')) return 'live';
-  return 'test';
+  if (key.startsWith('mvt_sk_live_')) return 'live';
+  if (key.startsWith('mvt_sk_test_')) return 'test';
+  return 'configured';
+}
+
+function getMovantraBaseUrl(): string {
+  const fallback = 'https://api.movantrapay.com/v1';
+  const raw = (process.env.MOVANTRA_API_BASE_URL || fallback).trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' ? parsed.toString().replace(/\/+$/, '') : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function getMovantraEndpoint(envName: string, fallbackPath: string): string {
+  const raw = (process.env[envName] || fallbackPath).trim();
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
+
+async function movantraFetch(
+  pathOrTemplate: string,
+  options: { method?: string; body?: unknown; params?: Record<string, string> } = {},
+) {
+  const secretKey = getMovantraSecretKey();
+  if (!secretKey) {
+    return {
+      ok: false,
+      httpOk: false,
+      status: 500,
+      data: null as Record<string, unknown> | null,
+      message: 'Movantra Pay is not configured yet. Add MOVANTRA_SECRET_KEY in Settings → Secrets.',
+    };
+  }
+  let resolvedPath = pathOrTemplate;
+  if (options.params) {
+    for (const [k, v] of Object.entries(options.params)) {
+      resolvedPath = resolvedPath.replace(`{${k}}`, encodeURIComponent(v));
+    }
+  }
+  const url = `${getMovantraBaseUrl()}${resolvedPath.startsWith('/') ? resolvedPath : `/${resolvedPath}`}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${secretKey}`,
+    Accept: 'application/json',
+  };
+  const publicKey = getMovantraPublicKey();
+  if (publicKey) headers['X-Movantra-Public-Key'] = publicKey;
+  const method = String(options.method || 'GET').toUpperCase();
+  const init: RequestInit = { method, headers, signal: AbortSignal.timeout(15000) };
+  if (options.body !== undefined && method !== 'GET' && method !== 'HEAD') {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(options.body);
+  }
+  const res = await fetch(url, init);
+  const rawText = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
+  const statusFlag = data?.status;
+  const ok =
+    res.ok &&
+    (statusFlag === undefined || statusFlag === true || statusFlag === 'success' || statusFlag === 'ok');
+  const message =
+    typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : '';
+  return { ok, httpOk: res.ok, status: res.status, data, message };
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  return bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
 
 function broadcastEvent(type: string): void {
@@ -753,7 +844,7 @@ function sanitizeMember(member: MemberRecord) {
     planName: spec.name,
     status: member.status,
     paymentStatus: member.status === 'active' ? 'paid' : 'unpaid',
-    paystackReference: member.paystackReference,
+    movantraReference: member.movantraReference,
     walletBalance: member.walletBalance,
     totalEarned,
     foodStreak: member.foodStreak,
@@ -818,18 +909,14 @@ function activateMemberIdempotent(reference: string): MemberRecord | null {
     payment.verified = true;
     member.activity.unshift({
       id: `act_${crypto.randomBytes(6).toString('hex')}`,
-      label: `Payment Confirmed by Paystack (${reference})`,
+      label: `Payment Confirmed by Movantra (${reference})`,
       amount: 0,
       direction: 'credit',
-      adminComment: 'Payment received via Paystack. Waiting for admin review and wallet credit.',
+      adminComment: 'Payment received via Movantra Pay. Waiting for admin review and wallet credit.',
       createdAt: new Date().toISOString(),
     });
   }
   return member;
-}
-
-function getPaystackSecretKey(): string {
-  return (process.env.PAYSTACK_SECRET_KEY || '').trim();
 }
 
 function normalizeWhatsAppUrl(raw: string): string | null {
@@ -1151,7 +1238,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Expires', '0');
     res.setHeader('Surrogate-Control', 'no-store');
   }
-  if (req.path === '/api/paystack/upload-receipt' || req.path === '/api/tasks/post-meal') {
+  if (req.path === '/api/movantra/upload-receipt' || req.path === '/api/tasks/post-meal') {
     next();
     return;
   }
@@ -1185,8 +1272,9 @@ app.get('/api/events', (req: Request, res: Response) => {
 // Public config readiness status (never leaks key material or private group invite URL)
 app.get('/api/config/status', (_req: Request, res: Response) => {
   res.json({
-    paystackConfigured: Boolean(getPaystackSecretKey()),
-    paystackMode: getPaystackMode(),
+    movantraConfigured: Boolean(getMovantraSecretKey()),
+    movantraMode: getMovantraMode(),
+    movantraPublicKey: getMovantraPublicKey() || null,
     jwtSecretConfigured: (process.env.JWT_SECRET || '').trim().length >= 32,
     whatsappGroupConfigured: Boolean(getSafeWhatsAppGroupUrl()),
     whatsappAccessMode: getWhatsAppAccessMode(),
@@ -1201,9 +1289,9 @@ app.get('/api/config/whatsapp', (req: Request, res: Response) => {
   res.json(getWhatsAppAccessForMember(auth?.member || null));
 });
 
-// Upload payment receipt linked to a pending or verified Paystack reference, then return WhatsApp group URL
+// Upload payment receipt linked to a pending or verified Movantra reference, then return WhatsApp group URL
 app.post(
-  '/api/paystack/upload-receipt',
+  '/api/movantra/upload-receipt',
   express.json({ limit: '8mb' }),
   (req: Request, res: Response) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1222,7 +1310,7 @@ app.post(
     if (authMember) {
       member = authMember.member;
       if (!effectiveRef) {
-        effectiveRef = member.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+        effectiveRef = member.movantraReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
       }
       if (!paymentsByRef.has(effectiveRef)) {
         paymentsByRef.set(effectiveRef, {
@@ -1357,9 +1445,9 @@ app.post(
   },
 );
 
-// Initialize Paystack checkout for Magnate or Tycoon Verification Pass
-app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
-  const secretKey = getPaystackSecretKey();
+// Initialize Movantra Pay checkout / dynamic virtual account for Magnate or Tycoon Verification Pass
+app.post('/api/movantra/initialize', async (req: Request, res: Response) => {
+  const secretKey = getMovantraSecretKey();
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const existingAuth = getAuthenticatedMember(req);
 
@@ -1377,7 +1465,7 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     member = existingAuth.member;
     member.plan = plan;
     reference = `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
-    member.paystackReference = reference;
+    member.movantraReference = reference;
   } else {
     const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
     const usernameRaw = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
@@ -1458,7 +1546,7 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
       passwordHash: hash,
       plan,
       status: 'pending',
-      paystackReference: reference,
+      movantraReference: reference,
       walletBalance: prev?.walletBalance || 0,
       foodStreak: prev?.foodStreak || 0,
       lastMealAt: prev?.lastMealAt || null,
@@ -1497,32 +1585,31 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     res.status(503).json({
       status: false,
       accountCreated: true,
-      error: 'PAYSTACK_NOT_CONFIGURED',
+      error: 'MOVANTRA_NOT_CONFIGURED',
       reference,
       pendingToken,
       sessionToken,
       member: sanitizeMember(member),
       message:
-        'Your account has been created with Payment Pending! Paystack is not configured yet — you can open your dashboard or log in anytime.',
+        'Your account has been created with Payment Pending! Movantra Pay is not configured yet — you can open your dashboard or log in anytime.',
     });
     return;
   }
 
   try {
-    const paystackRes = await fetch('https://api.paystack.co/charge', {
+    const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const result = await movantraFetch(vaPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email: member.email,
+      body: {
+        type: 'dynamic',
+        account_type: 'dynamic',
         amount: spec.amountKobo,
         currency: 'NGN',
         reference,
-        bank_transfer: {
-          account_expires_at: expiresAt,
-        },
+        expires_at: expiresAt,
+        email: member.email,
+        account_name: member.fullName,
+        customer: { name: member.fullName, email: member.email, phone: member.phone },
         metadata: {
           member_id: member.id,
           full_name: member.fullName,
@@ -1531,55 +1618,58 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
           plan,
           plan_name: spec.name,
         },
-      }),
+      },
     });
 
-    const data = (await paystackRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: {
-        reference?: string;
-        status?: string;
-        display_text?: string;
-        account_name?: string;
-        account_number?: string;
-        account_expires_at?: string;
-        bank?: { name?: string };
-      };
-    };
-
-    const tx = data.data;
-    if (!paystackRes.ok || !data.status || !tx?.account_number) {
-      res.status(502).json({
+    const rawData = (result.data?.data as Record<string, unknown> | undefined) || result.data || {};
+    const node = (rawData.virtual_account as Record<string, unknown> | undefined) || rawData;
+    const accountNumber = String(node.account_number || node.accountNumber || node.nuban || '').trim();
+    if (!result.ok || !accountNumber) {
+      res.status(result.httpOk ? 502 : result.status || 502).json({
         status: false,
         accountCreated: true,
-        error: 'PAYSTACK_TRANSFER_FAILED',
+        error: 'MOVANTRA_TRANSFER_FAILED',
         reference,
         pendingToken,
         sessionToken,
         member: sanitizeMember(member),
         message:
-          data.message ||
-          'Your account was created, but Paystack could not generate a bank transfer virtual account right now. You can open your dashboard or retry payment later.',
+          result.message ||
+          'Your account was created, but Movantra Pay could not generate a bank transfer virtual account right now. You can open your dashboard or retry payment later.',
       });
       return;
     }
 
+    const finalRef = String(node.reference || node.tx_ref || reference);
+    if (finalRef !== reference) {
+      member.movantraReference = finalRef;
+      paymentsByRef.set(finalRef, {
+        reference: finalRef,
+        memberId: member.id,
+        plan,
+        expectedAmountKobo: spec.amountKobo,
+        verified: false,
+        createdAt: new Date().toISOString(),
+      });
+      saveStore();
+    }
+
+    const bankObj = node.bank as { name?: string } | undefined;
     res.json({
       status: true,
       accountCreated: true,
       mode: 'bank_transfer',
-      reference: tx.reference || reference,
+      reference: finalRef,
       pendingToken,
       sessionToken,
       member: sanitizeMember(member),
       plan,
       firstName: member.fullName.split(/\s+/)[0] || member.fullName,
-      accountNumber: tx.account_number,
-      accountName: tx.account_name || 'IMPACTRA NETWORK',
-      bankName: tx.bank?.name || 'Paystack Virtual Bank',
-      expiresAt: tx.account_expires_at || expiresAt,
-      displayText: tx.display_text || 'Send the exact amount to the account number shown.',
+      accountNumber,
+      accountName: String(node.account_name || node.accountName || 'IMPACTRA NETWORK'),
+      bankName: String(node.bank_name || node.bankName || bankObj?.name || 'Movantra Virtual Bank'),
+      expiresAt: String(node.expires_at || node.account_expires_at || expiresAt),
+      displayText: String(node.display_text || 'Send the exact amount to the account number shown.'),
       amountNaira: spec.amountNaira,
       planName: spec.name,
     });
@@ -1587,24 +1677,23 @@ app.post('/api/paystack/initialize', async (req: Request, res: Response) => {
     res.status(502).json({
       status: false,
       accountCreated: true,
-      error: 'PAYSTACK_NETWORK_ERROR',
+      error: 'MOVANTRA_NETWORK_ERROR',
       reference,
       pendingToken,
       sessionToken,
       member: sanitizeMember(member),
       message:
-        'Your account was created, but we could not reach Paystack right now. You can open your dashboard or retry payment anytime.',
+        'Your account was created, but we could not reach Movantra Pay right now. You can open your dashboard or retry payment anytime.',
     });
   }
 });
 
-// Switch pending plan on the Payment Page and generate a new Paystack virtual account
-app.post('/api/paystack/switch-plan', async (req: Request, res: Response) => {
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+// Switch pending plan on the Payment Page and generate a new Movantra virtual account
+app.post('/api/movantra/switch-plan', async (req: Request, res: Response) => {
+  if (!getMovantraSecretKey()) {
     res.status(503).json({
-      error: 'PAYSTACK_NOT_CONFIGURED',
-      message: 'Paystack is not configured on the server.',
+      error: 'MOVANTRA_NOT_CONFIGURED',
+      message: 'Movantra Pay is not configured on the server.',
     });
     return;
   }
@@ -1635,20 +1724,19 @@ app.post('/api/paystack/switch-plan', async (req: Request, res: Response) => {
   const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
   try {
-    const paystackRes = await fetch('https://api.paystack.co/charge', {
+    const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const result = await movantraFetch(vaPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        email: member.email,
+      body: {
+        type: 'dynamic',
+        account_type: 'dynamic',
         amount: spec.amountKobo,
         currency: 'NGN',
         reference,
-        bank_transfer: {
-          account_expires_at: expiresAt,
-        },
+        expires_at: expiresAt,
+        email: member.email,
+        account_name: member.fullName,
+        customer: { name: member.fullName, email: member.email, phone: member.phone },
         metadata: {
           member_id: member.id,
           full_name: member.fullName,
@@ -1656,35 +1744,25 @@ app.post('/api/paystack/switch-plan', async (req: Request, res: Response) => {
           plan,
           plan_name: spec.name,
         },
-      }),
+      },
     });
 
-    const data = (await paystackRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: {
-        reference?: string;
-        display_text?: string;
-        account_name?: string;
-        account_number?: string;
-        account_expires_at?: string;
-        bank?: { name?: string };
-      };
-    };
-
-    const tx = data.data;
-    if (!paystackRes.ok || !data.status || !tx?.account_number) {
-      res.status(502).json({
-        error: 'PAYSTACK_TRANSFER_FAILED',
-        message: data.message || 'Could not generate a new Paystack account for the selected plan.',
+    const rawData = (result.data?.data as Record<string, unknown> | undefined) || result.data || {};
+    const node = (rawData.virtual_account as Record<string, unknown> | undefined) || rawData;
+    const accountNumber = String(node.account_number || node.accountNumber || node.nuban || '').trim();
+    if (!result.ok || !accountNumber) {
+      res.status(result.httpOk ? 502 : result.status || 502).json({
+        error: 'MOVANTRA_TRANSFER_FAILED',
+        message: result.message || 'Could not generate a new Movantra account for the selected plan.',
       });
       return;
     }
 
+    const finalRef = String(node.reference || node.tx_ref || reference);
     member.plan = plan;
-    member.paystackReference = tx.reference || reference;
-    paymentsByRef.set(member.paystackReference, {
-      reference: member.paystackReference,
+    member.movantraReference = finalRef;
+    paymentsByRef.set(finalRef, {
+      reference: finalRef,
       memberId: member.id,
       plan,
       expectedAmountKobo: spec.amountKobo,
@@ -1693,41 +1771,41 @@ app.post('/api/paystack/switch-plan', async (req: Request, res: Response) => {
     });
     saveStore();
 
+    const bankObj = node.bank as { name?: string } | undefined;
     res.json({
       mode: 'bank_transfer',
-      reference: member.paystackReference,
+      reference: finalRef,
       pendingToken,
       plan,
       firstName: member.fullName.split(/\s+/)[0] || member.fullName,
-      accountNumber: tx.account_number,
-      accountName: tx.account_name || 'IMPACTRA NETWORK',
-      bankName: tx.bank?.name || 'Paystack Virtual Bank',
-      expiresAt: tx.account_expires_at || expiresAt,
-      displayText: tx.display_text || 'Send the exact amount to the account number shown.',
+      accountNumber,
+      accountName: String(node.account_name || node.accountName || 'IMPACTRA NETWORK'),
+      bankName: String(node.bank_name || node.bankName || bankObj?.name || 'Movantra Virtual Bank'),
+      expiresAt: String(node.expires_at || node.account_expires_at || expiresAt),
+      displayText: String(node.display_text || 'Send the exact amount to the account number shown.'),
       amountNaira: spec.amountNaira,
       planName: spec.name,
     });
   } catch {
     res.status(502).json({
-      error: 'PAYSTACK_NETWORK_ERROR',
-      message: 'Unable to reach Paystack right now.',
+      error: 'MOVANTRA_NETWORK_ERROR',
+      message: 'Unable to reach Movantra Pay right now.',
     });
   }
 });
 
-// Verify Paystack transaction server-side before activating member account
-app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) => {
+// Verify Movantra transaction server-side before activating member account
+app.get('/api/movantra/verify/:reference', async (req: Request, res: Response) => {
   const reference = String(req.params.reference || '').trim();
   if (!REF_RE.test(reference)) {
     res.status(400).json({ error: 'INVALID_REFERENCE', message: 'Invalid payment reference.' });
     return;
   }
 
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+  if (!getMovantraSecretKey()) {
     res.status(503).json({
-      error: 'PAYSTACK_NOT_CONFIGURED',
-      message: 'Paystack secret key is missing on the server.',
+      error: 'MOVANTRA_NOT_CONFIGURED',
+      message: 'Movantra secret key is missing on the server.',
     });
     return;
   }
@@ -1748,49 +1826,35 @@ app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) =
       return;
     }
     const token = createSessionToken(member.id);
-    res.json({
-      verified: true,
-      token,
-      member: sanitizeMember(member),
-    });
+    res.json({ verified: true, token, member: sanitizeMember(member) });
     return;
   }
 
   try {
-    const verifyRes = await fetch(
-      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${secretKey}`,
-        },
-      },
-    );
+    const verifyPath = getMovantraEndpoint('MOVANTRA_VERIFY_PATH', '/transactions/verify/{reference}');
+    const result = await movantraFetch(verifyPath, { method: 'GET', params: { reference } });
+    const rawData = (result.data?.data as Record<string, unknown> | undefined) || result.data || {};
+    const tx = (rawData.transaction as Record<string, unknown> | undefined) || rawData;
+    const rawStatus = String(tx.status || tx.payment_status || '').trim().toLowerCase();
+    const isSuccess =
+      rawStatus === 'success' || rawStatus === 'successful' || rawStatus === 'paid' || rawStatus === 'completed';
+    const currency = String(tx.currency || 'NGN').trim().toUpperCase();
+    const amountKobo = Number(tx.amount_kobo ?? tx.amountKobo ?? tx.amount ?? 0);
+    const txRef = String(tx.reference || tx.tx_ref || '').trim();
 
-    const payload = (await verifyRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: {
-        status?: string;
-        amount?: number;
-        currency?: string;
-        reference?: string;
-      };
-    };
-
-    const tx = payload.data;
     if (
-      !verifyRes.ok ||
-      !payload.status ||
-      !tx ||
-      tx.status !== 'success' ||
-      tx.currency !== 'NGN' ||
-      tx.amount !== pending.expectedAmountKobo ||
-      tx.reference !== reference
+      !result.ok ||
+      !isSuccess ||
+      currency !== 'NGN' ||
+      Math.round(amountKobo) !== pending.expectedAmountKobo ||
+      (txRef && txRef !== reference)
     ) {
       res.status(402).json({
         verified: false,
         error: 'PAYMENT_NOT_CONFIRMED',
-        message: 'Payment has not been confirmed yet. If you just paid, please wait a moment and retry.',
+        message:
+          result.message ||
+          'Payment has not been confirmed yet. If you just paid, please wait a moment and retry.',
       });
       return;
     }
@@ -1803,74 +1867,105 @@ app.get('/api/paystack/verify/:reference', async (req: Request, res: Response) =
 
     broadcastEvent('members:updated');
     const token = createSessionToken(member.id);
-    res.json({
-      verified: true,
-      token,
-      member: sanitizeMember(member),
-    });
+    res.json({ verified: true, token, member: sanitizeMember(member) });
   } catch {
     res.status(502).json({
-      error: 'PAYSTACK_VERIFY_ERROR',
-      message: 'Unable to verify payment with Paystack right now.',
+      error: 'MOVANTRA_VERIFY_ERROR',
+      message: 'Unable to verify payment with Movantra Pay right now.',
     });
   }
 });
 
-// Paystack Webhook with HMAC-SHA512 signature verification
-app.post('/api/paystack/webhook', (req: RawBodyRequest, res: Response) => {
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+// Movantra Webhook with constant-time HMAC signature verification
+app.post('/api/movantra/webhook', (req: RawBodyRequest, res: Response) => {
+  const webhookSecret = getMovantraWebhookSecret();
+  if (!webhookSecret) {
     res.status(503).send('Not configured');
     return;
   }
 
-  const signature = String(req.headers['x-paystack-signature'] || '');
+  const signature = String(
+    req.headers['x-movantra-signature'] ||
+      req.headers['movantra-signature'] ||
+      req.headers['x-webhook-signature'] ||
+      '',
+  )
+    .trim()
+    .replace(/^sha(?:256|512)=/i, '');
   const rawBody = req.rawBody;
   if (!signature || !rawBody) {
     res.status(401).send('Missing signature');
     return;
   }
 
-  const expectedHex = crypto.createHmac('sha512', secretKey).update(rawBody).digest('hex');
-  const sigBuf = Buffer.from(signature, 'utf8');
-  const expBuf = Buffer.from(expectedHex, 'utf8');
-
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  const sha256Hex = crypto.createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+  const sha512Hex = crypto.createHmac('sha512', webhookSecret).update(rawBody).digest('hex');
+  if (!timingSafeHexMatch(signature, sha256Hex) && !timingSafeHexMatch(signature, sha512Hex)) {
     res.status(401).send('Invalid signature');
     return;
   }
 
   const event = req.body as {
     event?: string;
-    data?: { reference?: string; transfer_code?: string; status?: string; amount?: number; currency?: string };
+    type?: string;
+    data?: {
+      reference?: string;
+      tx_ref?: string;
+      transfer_code?: string;
+      status?: string;
+      amount?: number;
+      amount_kobo?: number;
+      currency?: string;
+    };
   };
+  const eventName = String(event?.event || event?.type || '').trim().toLowerCase();
+  const data = event?.data || {};
+  const status = String(data.status || '').trim().toLowerCase();
+  const ref = String(data.reference || data.tx_ref || '').trim();
+  const transferCode = String(data.transfer_code || '').trim();
 
-  if (event?.event === 'charge.success' && event.data?.reference && event.data.status === 'success') {
-    const pending = paymentsByRef.get(event.data.reference);
+  const isChargeSuccess =
+    (eventName === 'charge.success' ||
+      eventName === 'payment.success' ||
+      eventName === 'transaction.success' ||
+      eventName === 'collection.success') &&
+    (status === 'success' || status === 'successful' || status === 'paid' || status === 'completed');
+
+  const isTransferSuccess =
+    eventName === 'transfer.success' || eventName === 'payout.success' || eventName === 'payout.completed';
+  const isTransferFailed =
+    eventName === 'transfer.failed' ||
+    eventName === 'transfer.reversed' ||
+    eventName === 'payout.failed' ||
+    eventName === 'payout.reversed';
+
+  if (isChargeSuccess && ref) {
+    const pending = paymentsByRef.get(ref);
+    const amountKobo = Number(data.amount_kobo ?? data.amount ?? 0);
     if (
       pending &&
-      event.data.currency === 'NGN' &&
-      event.data.amount === pending.expectedAmountKobo
+      String(data.currency || 'NGN').toUpperCase() === 'NGN' &&
+      Math.round(amountKobo) === pending.expectedAmountKobo
     ) {
-      activateMemberIdempotent(event.data.reference);
+      activateMemberIdempotent(ref);
       broadcastEvent('members:updated');
     }
-  } else if (event?.event === 'transfer.success') {
+  } else if (isTransferSuccess) {
     const w =
-      (event.data?.transfer_code && withdrawalsByTransferCode.get(event.data.transfer_code)) ||
-      (event.data?.reference && withdrawalsByRef.get(event.data.reference));
+      (transferCode && withdrawalsByTransferCode.get(transferCode)) ||
+      (ref && withdrawalsByRef.get(ref));
     if (w && w.status !== 'paid') {
       w.status = 'paid';
       w.paidAt = new Date().toISOString();
-      w.note = 'Paid via Paystack transfer';
+      w.note = 'Paid via Movantra transfer';
       const member = membersById.get(w.memberId);
       if (member) syncWithdrawalActivityStatus(member, w.id, 'paid');
       broadcastEvent('withdrawals:updated');
     }
-  } else if (event?.event === 'transfer.failed' || event?.event === 'transfer.reversed') {
+  } else if (isTransferFailed) {
     const w =
-      (event.data?.transfer_code && withdrawalsByTransferCode.get(event.data.transfer_code)) ||
-      (event.data?.reference && withdrawalsByRef.get(event.data.reference));
+      (transferCode && withdrawalsByTransferCode.get(transferCode)) ||
+      (ref && withdrawalsByRef.get(ref));
     if (w && !w.refunded && w.status !== 'paid') {
       refundWithdrawalIdempotent(w, 'failed');
       broadcastEvent('withdrawals:updated');
@@ -1880,7 +1975,7 @@ app.post('/api/paystack/webhook', (req: RawBodyRequest, res: Response) => {
   res.status(200).send('OK');
 });
 
-// Register unpaid member account immediately (before Paystack checkout)
+// Register unpaid member account immediately (before Movantra checkout)
 app.post('/api/auth/register', (req: Request, res: Response) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
@@ -1951,7 +2046,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
 
   const { salt, hash } = hashPassword(password);
   const memberId = existingId || `mem_${crypto.randomBytes(8).toString('hex')}`;
-  const reference = existing?.paystackReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+  const reference = existing?.movantraReference || `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
 
   const member: MemberRecord = {
     id: memberId,
@@ -1963,7 +2058,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     passwordHash: hash,
     plan,
     status: 'pending',
-    paystackReference: reference,
+    movantraReference: reference,
     walletBalance: existing?.walletBalance || 0,
     foodStreak: existing?.foodStreak || 0,
     lastMealAt: existing?.lastMealAt || null,
@@ -2450,7 +2545,7 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
 
   const wdrId = `wdr_${crypto.randomBytes(6).toString('hex')}`;
   if (idemKey) withdrawalIdempotencyMap.set(idemKey, wdrId);
-  const paystackReference = `IMPW_${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+  const movantraReference = `IMPW_${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 
   const record: WithdrawalRecord = {
     id: wdrId,
@@ -2463,19 +2558,19 @@ app.post('/api/withdrawals', (req: Request, res: Response) => {
     accountName,
     amount: roundedAmount,
     status: 'pending',
-    paystackTransferCode: null,
-    paystackReference,
+    movantraTransferCode: null,
+    movantraReference,
     approvedAt: null,
     paidAt: null,
     rejectedAt: null,
     refunded: false,
-    note: 'Pending review (24–48 hrs). Once approved, Paystack pays within 1 hr.',
+    note: 'Pending review (24–48 hrs). Once approved, Movantra pays within 1 hr.',
     createdAt: now,
   };
 
   auth.member.withdrawals.unshift(record);
   withdrawalsById.set(record.id, record);
-  withdrawalsByRef.set(record.paystackReference, record);
+  withdrawalsByRef.set(record.movantraReference, record);
 
   auth.member.activity.unshift({
     id: `act_${crypto.randomBytes(6).toString('hex')}`,
@@ -2588,7 +2683,7 @@ app.get('/api/admin/overview', (req: Request, res: Response) => {
 
   res.json({
     admin,
-    paystackMode: getPaystackMode(),
+    movantraMode: getMovantraMode(),
     whatsappGroupUrl: canViewSettings ? effective.url : null,
     whatsappSource: effective.source,
     whatsappAccessMode: getWhatsAppAccessMode(),
@@ -2799,7 +2894,7 @@ app.post('/api/admin/members/:id/credit', (req: Request, res: Response) => {
   });
 });
 
-// Admin Withdrawals Review + Real Paystack Transfer Approval
+// Admin Withdrawals Review + Real Movantra Transfer Approval
 app.get('/api/admin/withdrawals', (req: Request, res: Response) => {
   if (!requireAdminPermission(req, res, 'withdrawals')) return;
   const list = Array.from(withdrawalsById.values()).sort((a, b) =>
@@ -2825,85 +2920,54 @@ app.post('/api/admin/withdrawals/:id/approve', async (req: Request, res: Respons
     return;
   }
 
-  const secretKey = getPaystackSecretKey();
-  if (!secretKey) {
+  if (!getMovantraSecretKey()) {
     res.status(503).json({
-      error: 'PAYSTACK_NOT_CONFIGURED',
-      message: 'PAYSTACK_SECRET_KEY is missing. Configure it in Settings → Secrets to approve payouts.',
+      error: 'MOVANTRA_NOT_CONFIGURED',
+      message: 'MOVANTRA_SECRET_KEY is missing. Configure it in Settings → Secrets to approve payouts.',
     });
     return;
   }
 
   try {
-    // Step 1: Create Paystack Transfer Recipient
-    const rcptRes = await fetch('https://api.paystack.co/transferrecipient', {
+    const transferPath = getMovantraEndpoint('MOVANTRA_TRANSFER_PATH', '/transfers');
+    const trResult = await movantraFetch(transferPath, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        type: 'nuban',
-        name: record.accountName,
-        account_number: record.accountNumber,
-        bank_code: record.bankCode,
+      body: {
+        amount: record.amount * 100,
         currency: 'NGN',
-      }),
+        bank_code: record.bankCode,
+        account_number: record.accountNumber,
+        account_name: record.accountName,
+        reference: record.movantraReference,
+        reason: `Impactra payout (${record.memberName})`,
+        narration: `Impactra payout (${record.memberName})`,
+      },
     });
-    const rcptData = (await rcptRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: { recipient_code?: string };
-    };
-    const recipientCode = rcptData.data?.recipient_code;
-    if (!rcptRes.ok || !rcptData.status || !recipientCode) {
-      res.status(502).json({
-        error: 'PAYSTACK_RECIPIENT_FAILED',
-        message: rcptData.message || 'Paystack could not verify the bank recipient details.',
+    if (!trResult.ok) {
+      res.status(trResult.httpOk ? 502 : trResult.status || 502).json({
+        error: 'MOVANTRA_TRANSFER_FAILED',
+        message:
+          trResult.message ||
+          'Movantra Pay could not initiate transfer. Confirm Transfers are enabled and your Movantra balance is funded.',
       });
       return;
     }
 
-    // Step 2: Initiate real Paystack Transfer (in kobo)
-    const txRes = await fetch('https://api.paystack.co/transfer', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secretKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        source: 'balance',
-        reason: `Impactra payout (${record.memberName})`,
-        amount: record.amount * 100,
-        recipient: recipientCode,
-        reference: record.paystackReference,
-      }),
-    });
-    const txData = (await txRes.json()) as {
-      status?: boolean;
-      message?: string;
-      data?: { transfer_code?: string; status?: string };
-    };
-    if (!txRes.ok || !txData.status) {
-      res.status(502).json({
-        error: 'PAYSTACK_TRANSFER_FAILED',
-        message:
-          txData.message ||
-          'Paystack could not initiate transfer. Confirm Transfers are enabled and your Paystack balance is funded.',
-      });
-      return;
-    }
+    const rawData = (trResult.data?.data as Record<string, unknown> | undefined) || trResult.data || {};
+    const transferNode = (rawData.transfer as Record<string, unknown> | undefined) || rawData;
+    const rawStatus = String(transferNode.status || '').trim().toLowerCase();
+    const isPaid =
+      rawStatus === 'success' || rawStatus === 'successful' || rawStatus === 'paid' || rawStatus === 'completed';
+    const transferCode = String(transferNode.transfer_code || transferNode.transferCode || transferNode.id || '').trim() || null;
 
     const now = new Date().toISOString();
-    const transferCode = txData.data?.transfer_code || null;
-    record.status = txData.data?.status === 'success' ? 'paid' : 'approved';
+    record.status = isPaid ? 'paid' : 'approved';
     record.approvedAt = now;
-    if (record.status === 'paid') record.paidAt = now;
-    record.paystackTransferCode = transferCode;
-    record.note =
-      record.status === 'paid'
-        ? 'Paid via Paystack transfer'
-        : 'Approved · Paystack pays within 1 hour';
+    if (isPaid) record.paidAt = now;
+    record.movantraTransferCode = transferCode;
+    record.note = isPaid
+      ? 'Paid via Movantra transfer'
+      : 'Approved · Movantra pays within 1 hour';
     if (transferCode) {
       withdrawalsByTransferCode.set(transferCode, record);
     }
@@ -2915,8 +2979,8 @@ app.post('/api/admin/withdrawals/:id/approve', async (req: Request, res: Respons
     res.json({ ok: true, withdrawal: record });
   } catch {
     res.status(502).json({
-      error: 'PAYSTACK_NETWORK_ERROR',
-      message: 'Unable to reach Paystack right now. Withdrawal remains pending.',
+      error: 'MOVANTRA_NETWORK_ERROR',
+      message: 'Unable to reach Movantra Pay right now. Withdrawal remains pending.',
     });
   }
 });
