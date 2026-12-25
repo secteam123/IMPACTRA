@@ -22,7 +22,13 @@ export function getMovantraMode(secretKey = getMovantraSecretKey()) {
 }
 
 export function getMovantraBaseUrl() {
-  const raw = (process.env.MOVANTRA_API_BASE_URL || DEFAULT_MOVANTRA_BASE_URL).trim().replace(/\/+$/, '');
+  const raw = (
+    process.env.MOVANTRA_API_BASE ||
+    process.env.MOVANTRA_API_BASE_URL ||
+    DEFAULT_MOVANTRA_BASE_URL
+  )
+    .trim()
+    .replace(/\/+$/, '');
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:') return DEFAULT_MOVANTRA_BASE_URL;

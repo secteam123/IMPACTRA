@@ -447,7 +447,9 @@ function getMovantraMode(): 'live' | 'test' | 'configured' | 'unconfigured' {
 
 function getMovantraBaseUrl(): string {
   const fallback = 'https://api.movantrapay.com/v1';
-  const raw = (process.env.MOVANTRA_API_BASE_URL || fallback).trim().replace(/\/+$/, '');
+  const raw = (process.env.MOVANTRA_API_BASE || process.env.MOVANTRA_API_BASE_URL || fallback)
+    .trim()
+    .replace(/\/+$/, '');
   try {
     const parsed = new URL(raw);
     return parsed.protocol === 'https:' ? parsed.toString().replace(/\/+$/, '') : fallback;

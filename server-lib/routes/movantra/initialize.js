@@ -305,12 +305,13 @@ export async function POST(request) {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const amountKobo = spec.amountNaira * 100;
     const result = await movantraRequest(vaPath, {
       method: 'POST',
       body: {
         type: 'dynamic',
         account_type: 'dynamic',
-        amount: spec.amountKobo,
+        amount: amountKobo,
         currency: 'NGN',
         reference,
         expires_at: expiresAt,

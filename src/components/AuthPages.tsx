@@ -1307,15 +1307,15 @@ export function AuthPages({
                 <span>{checkingPayment ? 'Checking payment...' : 'I have paid'}</span>
               </button>
 
-              {/* Movantra Pay Trust Footer */}
+              {/* Movantra Trust Footer */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                 <p className="flex items-center gap-2">
                   <ShieldCheckIcon />
-                  <span>Bank transfer through Movantra Pay. Impactra never sees your card or PIN.</span>
+                  <span>Bank transfer through Movantra. Impactra never sees your card or PIN.</span>
                 </p>
                 <img
                   src="/assets/aistudio/image_a0e28600.png"
-                  alt="Movantra Pay"
+                  alt="Movantra"
                   className="h-5 w-auto object-contain"
                 />
               </div>
