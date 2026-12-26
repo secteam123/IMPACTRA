@@ -180,6 +180,7 @@ function emptyState() {
     receipts: {},
     withdrawals: {},
     processedLedgerKeys: {},
+    deletedMemberIds: {},
     auditLogs: [],
     adminConfig: {
       adminUsername: null,
@@ -219,6 +220,9 @@ export function getStore() {
           if (raw.processedLedgerKeys && typeof raw.processedLedgerKeys === 'object') {
             state.processedLedgerKeys = raw.processedLedgerKeys;
           }
+          if (raw.deletedMemberIds && typeof raw.deletedMemberIds === 'object') {
+            state.deletedMemberIds = raw.deletedMemberIds;
+          }
           if (Array.isArray(raw.auditLogs)) state.auditLogs = raw.auditLogs;
           if (raw.adminConfig && typeof raw.adminConfig === 'object') {
             state.adminConfig = { ...state.adminConfig, ...raw.adminConfig };
@@ -230,6 +234,7 @@ export function getStore() {
     }
   }
   if (!state.admins || typeof state.admins !== 'object') state.admins = {};
+  if (!state.deletedMemberIds || typeof state.deletedMemberIds !== 'object') state.deletedMemberIds = {};
   if (!Array.isArray(state.auditLogs)) state.auditLogs = [];
   if (!WHATSAPP_ACCESS_MODES.includes(state.adminConfig.whatsappAccessMode)) {
     state.adminConfig.whatsappAccessMode = 'paid_only';
@@ -254,6 +259,7 @@ export function saveStore() {
         receipts: state.receipts,
         withdrawals: state.withdrawals,
         processedLedgerKeys: state.processedLedgerKeys,
+        deletedMemberIds: state.deletedMemberIds,
         auditLogs: state.auditLogs,
         adminConfig: state.adminConfig,
       }),
@@ -790,6 +796,9 @@ export function getAuthenticatedMember(request) {
   }
 
   const store = getStore();
+  if (store.deletedMemberIds && store.deletedMemberIds[payload.sub]) {
+    return null;
+  }
   let member = store.members[payload.sub];
   if (member) {
     if (member.isActive === false) return null;

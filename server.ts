@@ -3809,6 +3809,124 @@ app.patch('/api/admin/members/:id', (req: Request, res: Response) => {
   res.json({ ok: true, member: sanitizeMember(member) });
 });
 
+app.delete('/api/admin/members/:id', (req: Request, res: Response) => {
+  const admin = requireAdminPermission(req, res, 'users_manage');
+  if (!admin) return;
+  const id = String(req.params.id || '').trim();
+  if (!id) {
+    res.status(400).json({ ok: false, error: 'INVALID_MEMBER_ID', message: 'Valid member ID is required.' });
+    return;
+  }
+  const member = membersById.get(id);
+  if (!member) {
+    res.status(404).json({ ok: false, error: 'MEMBER_NOT_FOUND', message: 'Member not found.' });
+    return;
+  }
+
+  const memberEmail = String(member.email || '').trim().toLowerCase();
+  const memberUsername = String(member.username || '').trim().toLowerCase();
+  const memberRef = String(member.movantraReference || '').trim();
+
+  if (memberEmail && memberIdByEmail.get(memberEmail) === id) {
+    memberIdByEmail.delete(memberEmail);
+  }
+  if (memberUsername && memberIdByUsername.get(memberUsername) === id) {
+    memberIdByUsername.delete(memberUsername);
+  }
+
+  // Revoke active member sessions and pending tokens
+  for (const [token, mappedId] of sessionsByToken.entries()) {
+    if (mappedId === id) {
+      sessionsByToken.delete(token);
+      sessionMetaByToken.delete(token);
+    }
+  }
+  for (const [pendingTok, mappedId] of pendingTokenToMemberId.entries()) {
+    if (mappedId === id) {
+      pendingTokenToMemberId.delete(pendingTok);
+    }
+  }
+
+  // Remove associated payments
+  let removedPayments = 0;
+  for (const [ref, payment] of paymentsByRef.entries()) {
+    if (payment.memberId === id || (memberRef && ref === memberRef)) {
+      paymentsByRef.delete(ref);
+      removedPayments += 1;
+    }
+  }
+
+  // Remove associated receipts and safely delete stored receipt files
+  let removedReceipts = 0;
+  for (const [receiptId, receipt] of receiptsById.entries()) {
+    if (receipt.memberId === id) {
+      if (receipt.reference && receiptsByRef.get(receipt.reference)?.id === receiptId) {
+        receiptsByRef.delete(receipt.reference);
+      }
+      if (typeof receipt.storedFileName === 'string' && receipt.storedFileName) {
+        try {
+          const resolvedPath = path.resolve(RECEIPTS_DIR, receipt.storedFileName);
+          if (resolvedPath.startsWith(RECEIPTS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
+            fs.unlinkSync(resolvedPath);
+          }
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      receiptsById.delete(receiptId);
+      removedReceipts += 1;
+    }
+  }
+
+  // Remove associated withdrawals
+  let removedWithdrawals = 0;
+  for (const [withdrawalId, withdrawal] of withdrawalsById.entries()) {
+    if (withdrawal.memberId === id) {
+      if (withdrawal.movantraReference && withdrawalsByRef.get(withdrawal.movantraReference)?.id === withdrawalId) {
+        withdrawalsByRef.delete(withdrawal.movantraReference);
+      }
+      if (
+        withdrawal.movantraTransferCode &&
+        withdrawalsByTransferCode.get(withdrawal.movantraTransferCode)?.id === withdrawalId
+      ) {
+        withdrawalsByTransferCode.delete(withdrawal.movantraTransferCode);
+      }
+      withdrawalsById.delete(withdrawalId);
+      removedWithdrawals += 1;
+    }
+  }
+
+  for (const [idemKey] of withdrawalIdempotencyMap.entries()) {
+    if (idemKey.startsWith(`${id}:`)) {
+      withdrawalIdempotencyMap.delete(idemKey);
+    }
+  }
+
+  membersById.delete(id);
+
+  appendAuditLog({
+    actorAdmin: admin,
+    action: 'member.deleted',
+    targetType: 'member',
+    targetId: id,
+    targetLabel: memberUsername || memberEmail || id,
+    details: `Permanently deleted user ${member.fullName || memberUsername} (${memberEmail || 'no email'}) along with ${removedPayments} payment(s), ${removedReceipts} receipt(s), and ${removedWithdrawals} withdrawal(s).`,
+  });
+  saveStore();
+  broadcastEvent('members:updated');
+
+  res.json({
+    ok: true,
+    deletedMemberId: id,
+    removed: {
+      payments: removedPayments,
+      receipts: removedReceipts,
+      withdrawals: removedWithdrawals,
+    },
+    message: `Permanently deleted ${member.fullName || memberUsername || 'user'} and all associated records.`,
+  });
+});
+
 app.post('/api/admin/members/:id/reset-password', (req: Request, res: Response) => {
   const admin = requireAdminPermission(req, res, 'password_reset');
   if (!admin) return;

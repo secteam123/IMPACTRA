@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   EMAIL_RE,
+  RECEIPTS_DIR,
   USERNAME_RE,
   appendAuditLog,
   getStore,
@@ -139,4 +142,123 @@ export async function PATCH(request) {
   saveStore();
 
   return jsonResponse({ ok: true, member: sanitizeMember(member) });
+}
+
+export async function DELETE(request) {
+  const auth = requireAdminPermission(request, 'users_manage');
+  if (!auth.ok) return auth.errorResponse;
+
+  let memberId = '';
+  try {
+    const segments = new URL(request.url).pathname.split('/').filter(Boolean);
+    memberId = decodeURIComponent(segments[segments.length - 1] || '').trim();
+  } catch {
+    memberId = '';
+  }
+
+  if (!memberId) {
+    return jsonResponse({ ok: false, error: 'INVALID_MEMBER_ID', message: 'Valid member ID is required.' }, { status: 400 });
+  }
+
+  const store = getStore();
+  const member = store.members[memberId];
+  if (!member) {
+    return jsonResponse({ ok: false, error: 'MEMBER_NOT_FOUND', message: 'Member not found.' }, { status: 404 });
+  }
+
+  const memberEmail = String(member.email || '').trim().toLowerCase();
+  const memberUsername = String(member.username || '').trim().toLowerCase();
+  const memberRef = String(member.movantraReference || '').trim();
+  const relatedTokens = new Set([memberId]);
+  if (memberRef) relatedTokens.add(memberRef);
+
+  // Remove lookup indices if they still point to this member
+  if (memberEmail && store.memberIdByEmail[memberEmail] === memberId) {
+    delete store.memberIdByEmail[memberEmail];
+  }
+  if (memberUsername && store.memberIdByUsername[memberUsername] === memberId) {
+    delete store.memberIdByUsername[memberUsername];
+  }
+
+  // Remove associated payment records
+  let removedPayments = 0;
+  for (const [ref, payment] of Object.entries(store.payments || {})) {
+    if (payment && (payment.memberId === memberId || (memberRef && ref === memberRef))) {
+      relatedTokens.add(ref);
+      delete store.payments[ref];
+      removedPayments += 1;
+    }
+  }
+
+  // Remove associated receipts and safely delete stored files inside RECEIPTS_DIR
+  let removedReceipts = 0;
+  for (const [receiptId, receipt] of Object.entries(store.receipts || {})) {
+    if (receipt && receipt.memberId === memberId) {
+      relatedTokens.add(receiptId);
+      if (receipt.reference) relatedTokens.add(String(receipt.reference));
+      if (typeof receipt.storedFileName === 'string' && receipt.storedFileName) {
+        try {
+          const resolved = path.resolve(RECEIPTS_DIR, receipt.storedFileName);
+          if (resolved.startsWith(RECEIPTS_DIR + path.sep) && fs.existsSync(resolved)) {
+            fs.unlinkSync(resolved);
+          }
+        } catch {
+          // Best-effort cleanup of ephemeral receipt file
+        }
+      }
+      delete store.receipts[receiptId];
+      removedReceipts += 1;
+    }
+  }
+
+  // Remove associated withdrawal requests
+  let removedWithdrawals = 0;
+  for (const [withdrawalId, withdrawal] of Object.entries(store.withdrawals || {})) {
+    if (withdrawal && withdrawal.memberId === memberId) {
+      relatedTokens.add(withdrawalId);
+      if (withdrawal.reference) relatedTokens.add(String(withdrawal.reference));
+      if (withdrawal.movantraReference) relatedTokens.add(String(withdrawal.movantraReference));
+      delete store.withdrawals[withdrawalId];
+      removedWithdrawals += 1;
+    }
+  }
+
+  // Remove processed ledger keys linked to this member
+  for (const key of Object.keys(store.processedLedgerKeys || {})) {
+    for (const token of relatedTokens) {
+      if (token && key.includes(token)) {
+        delete store.processedLedgerKeys[key];
+        break;
+      }
+    }
+  }
+
+  // Delete member record and revoke any existing member session tokens
+  delete store.members[memberId];
+  if (!store.deletedMemberIds || typeof store.deletedMemberIds !== 'object') {
+    store.deletedMemberIds = {};
+  }
+  store.deletedMemberIds[memberId] = new Date().toISOString();
+
+  appendAuditLog({
+    actorAdmin: auth.admin,
+    action: 'member.deleted',
+    targetType: 'member',
+    targetId: memberId,
+    targetLabel: memberUsername || memberEmail || memberId,
+    details: `Permanently deleted user ${member.fullName || memberUsername} (${memberEmail || 'no email'}) along with ${removedPayments} payment(s), ${removedReceipts} receipt(s), and ${removedWithdrawals} withdrawal(s).`,
+  });
+
+  saveStore();
+
+  return jsonResponse({
+    ok: true,
+    deletedMemberId: memberId,
+    removed: {
+      payments: removedPayments,
+      receipts: removedReceipts,
+      withdrawals: removedWithdrawals,
+    },
+    message: `Permanently deleted ${member.fullName || memberUsername || 'user'} and all associated records.`,
+  });
 }

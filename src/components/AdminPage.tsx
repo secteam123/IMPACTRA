@@ -177,6 +177,9 @@ export function AdminPage({
   const [editMemberResetPassport, setEditMemberResetPassport] = useState(false);
   const [savingMemberEdit, setSavingMemberEdit] = useState(false);
   const [memberTempCreds, setMemberTempCreds] = useState<{ username: string; password: string; notice: string } | null>(null);
+  const [deleteMemberModal, setDeleteMemberModal] = useState<AdminMemberItem | null>(null);
+  const [deletingMember, setDeletingMember] = useState(false);
+  const [deleteMemberError, setDeleteMemberError] = useState<string | null>(null);
 
   // Withdrawals
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
@@ -771,6 +774,54 @@ export function AdminPage({
       loadAdminData(adminToken);
     } catch {
       setMemberFeedback({ kind: 'err', text: 'Network error resetting password.' });
+    }
+  };
+
+  const handleOpenDeleteMember = (m: AdminMemberItem) => {
+    setDeleteMemberError(null);
+    setDeleteMemberModal(m);
+  };
+
+  const handleConfirmDeleteMember = async () => {
+    if (!adminToken || !deleteMemberModal || deletingMember) return;
+    const target = deleteMemberModal;
+    setDeleteMemberError(null);
+    setMemberFeedback(null);
+    setDeletingMember(true);
+    onSetBusy(true);
+    try {
+      const res = await fetch(API.adminMemberItem(target.id), {
+        method: 'DELETE',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        deletedMemberId?: string;
+      };
+      if (!res.ok || data.ok === false) {
+        setDeleteMemberError(data.message || 'Could not permanently delete this user.');
+        return;
+      }
+
+      setMembers((prev) => prev.filter((item) => item.id !== target.id));
+      setReceipts((prev) => prev.filter((item) => item.memberId !== target.id));
+      setWithdrawals((prev) => prev.filter((item) => item.memberId !== target.id));
+      if (editMemberModal?.id === target.id) setEditMemberModal(null);
+      if (creditModalMember?.id === target.id) setCreditModalMember(null);
+      setDeleteMemberModal(null);
+      setMemberFeedback({
+        kind: 'ok',
+        text: data.message || `Permanently deleted ${target.fullName} (${target.email}).`,
+      });
+      loadAdminData(adminToken);
+    } catch {
+      setDeleteMemberError('Network error deleting user. Please try again.');
+    } finally {
+      setDeletingMember(false);
+      onSetBusy(false);
     }
   };
 
@@ -1525,6 +1576,11 @@ export function AdminPage({
                                 Reset Password
                               </button>
                             )}
+                            {hasPerm(currentAdmin, 'users_manage') && (
+                              <button type="button" onClick={() => handleOpenDeleteMember(m)} className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl bg-red-600 px-3.5 text-xs font-extrabold text-white shadow-[0_2px_0_0_#991b1b] hover:bg-red-700">
+                                Delete
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2152,6 +2208,88 @@ export function AdminPage({
               {savingMemberEdit ? 'Saving...' : 'Save Member'}
             </button>
           </form>
+        </div>
+      )}
+
+      {/* Permanent Delete User Confirmation Modal */}
+      {deleteMemberModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-member-title"
+          className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4"
+          onClick={() => {
+            if (!deletingMember) {
+              setDeleteMemberModal(null);
+              setDeleteMemberError(null);
+            }
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-[1.85rem] border-2 border-red-600 bg-white p-6 shadow-[5px_5px_0_0_#991b1b]"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <span className="inline-block rounded-full bg-red-100 px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-red-700">
+                  Irreversible Action
+                </span>
+                <h3 id="delete-member-title" className="mt-2 font-display text-xl font-black text-primary">
+                  Delete User Permanently?
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingMember}
+                onClick={() => {
+                  setDeleteMemberModal(null);
+                  setDeleteMemberError(null);
+                }}
+                className="cursor-pointer rounded-xl border border-input px-3 py-1 text-xs font-bold text-primary hover:bg-[#fff3cf] disabled:opacity-50"
+              >
+                Close
+              </button>
+            </div>
+
+            <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
+              This action is <strong className="text-red-700">permanent and cannot be undone</strong>. The user account, wallet balance, payment records, uploaded receipts, and withdrawal requests will all be permanently removed.
+            </p>
+
+            <div className="mt-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-xs">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-red-700">Confirm User Details</p>
+              <p className="mt-1.5 font-display text-base font-black text-primary">{deleteMemberModal.fullName}</p>
+              <p className="font-semibold text-primary">@{deleteMemberModal.username}</p>
+              <p className="text-muted-foreground">{deleteMemberModal.email}</p>
+            </div>
+
+            {deleteMemberError && (
+              <div role="alert" className="mt-3 rounded-xl border-2 border-red-600 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-700">
+                {deleteMemberError}
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingMember}
+                onClick={() => {
+                  setDeleteMemberModal(null);
+                  setDeleteMemberError(null);
+                }}
+                className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-xl border border-input bg-white px-4 text-xs font-bold text-primary hover:bg-[#fff3cf] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingMember}
+                onClick={handleConfirmDeleteMember}
+                className="inline-flex h-11 flex-1 cursor-pointer items-center justify-center rounded-xl bg-red-600 px-4 text-xs font-extrabold text-white shadow-[0_3px_0_0_#991b1b] hover:bg-red-700 disabled:opacity-60"
+              >
+                {deletingMember ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
