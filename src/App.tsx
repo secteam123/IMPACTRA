@@ -135,7 +135,7 @@ export default function App() {
       .catch(() => {
         setVerifyBanner({
           kind: 'err',
-          text: 'Unable to verify Movantra payment right now.',
+          text: 'Unable to verify payment right now.',
         });
       })
       .finally(() => {

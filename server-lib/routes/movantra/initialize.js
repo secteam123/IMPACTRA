@@ -4,6 +4,7 @@ import {
   getMovantraEndpoint,
   getMovantraSecretKey,
   movantraRequest,
+  resolveCustomerRef,
 } from '../../_movantra.js';
 import {
   EMAIL_RE,
@@ -89,12 +90,20 @@ export async function POST(request) {
       );
     }
 
+    const customer_ref = resolveCustomerRef(
+      body.customer_ref,
+      body.customerRef,
+      body.userId,
+      body.uid,
+      existingAuth?.member?.id,
+    );
     const payload = {
+      customer_ref,
       email,
-      amount: spec.amountKobo,
+      amount: spec.amountNaira * 100,
       currency: 'NGN',
       reference: `IMP_${crypto.randomBytes(10).toString('hex').toUpperCase()}`,
-      metadata: { ...rawMetadata, plan, plan_name: spec.name },
+      metadata: { ...rawMetadata, customer_ref, plan, plan_name: spec.name },
     };
 
     if (typeof body.callback_url === 'string' && body.callback_url.trim()) {
@@ -115,6 +124,7 @@ export async function POST(request) {
           {
             status: false,
             error: 'MOVANTRA_CHECKOUT_FAILED',
+            sentPayloadKeys: result.sentPayloadKeys,
             message: result.message || 'Movantra Pay could not initialize checkout right now.',
           },
           { status: result.status >= 400 && result.status < 600 ? result.status : 502 },
@@ -306,31 +316,44 @@ export async function POST(request) {
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
     const amountKobo = spec.amountNaira * 100;
+    const customer_ref = resolveCustomerRef(
+      body.customer_ref,
+      body.customerRef,
+      body.userId,
+      body.uid,
+      member.id,
+    );
+    const vaPayload = {
+      customer_ref,
+      type: 'dynamic',
+      account_type: 'dynamic',
+      amount: amountKobo,
+      currency: 'NGN',
+      reference,
+      expires_at: expiresAt,
+      name: member.fullName,
+      email: member.email,
+      phone: member.phone,
+      account_name: member.fullName,
+      customer: {
+        customer_ref,
+        name: member.fullName,
+        email: member.email,
+        phone: member.phone,
+      },
+      metadata: {
+        customer_ref,
+        member_id: member.id,
+        full_name: member.fullName,
+        username: member.username,
+        phone: member.phone,
+        plan,
+        plan_name: spec.name,
+      },
+    };
     const result = await movantraRequest(vaPath, {
       method: 'POST',
-      body: {
-        type: 'dynamic',
-        account_type: 'dynamic',
-        amount: amountKobo,
-        currency: 'NGN',
-        reference,
-        expires_at: expiresAt,
-        email: member.email,
-        account_name: member.fullName,
-        customer: {
-          name: member.fullName,
-          email: member.email,
-          phone: member.phone,
-        },
-        metadata: {
-          member_id: member.id,
-          full_name: member.fullName,
-          username: member.username,
-          phone: member.phone,
-          plan,
-          plan_name: spec.name,
-        },
-      },
+      body: vaPayload,
     });
 
     const va = result.ok ? extractVirtualAccount(result.data, reference, expiresAt) : null;
@@ -341,6 +364,8 @@ export async function POST(request) {
           accountCreated: true,
           error: 'MOVANTRA_TRANSFER_FAILED',
           reference,
+          customer_ref,
+          sentPayloadKeys: result.sentPayloadKeys,
           pendingToken,
           sessionToken,
           member: sanitized,

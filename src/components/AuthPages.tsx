@@ -260,7 +260,7 @@ export function AuthPages({
         };
         if (data.verified && data.token && data.member && !cancelled) {
           setVerifiedSession({ token: data.token, member: data.member });
-          setStatusNote('Payment confirmed by Movantra Pay! Please upload your receipt to unlock the WhatsApp group.');
+          setStatusNote('Payment confirmed! Please upload your receipt to unlock the WhatsApp group.');
           setPaymentStep((current) => (current === 'pay' ? 'receipt' : current));
         }
       } catch {
@@ -346,6 +346,10 @@ export function AuthPages({
         body: JSON.stringify({
           pendingToken: virtualAccount.pendingToken,
           plan: targetPlan,
+          customer_ref:
+            memberSession?.member?.id ||
+            virtualAccount.reference ||
+            `impactra_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         }),
       });
       const data = (await res.json()) as Partial<VirtualAccountDetails> & { message?: string };
@@ -363,14 +367,14 @@ export function AuthPages({
         firstName: data.firstName || virtualAccount.firstName,
         accountNumber: data.accountNumber,
         accountName: data.accountName || 'IMPACTRA NETWORK',
-        bankName: data.bankName || 'Movantra Virtual Bank',
+        bankName: data.bankName || 'Virtual Bank',
         expiresAt: data.expiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
         displayText: data.displayText || 'Send the exact amount to the account number shown.',
         amountNaira: data.amountNaira || (targetPlan === 'magnate' ? 9500 : 16500),
         planName: data.planName || (targetPlan === 'magnate' ? 'Magnate Plan' : 'Tycoon Plan'),
       });
     } catch {
-      setError('Unable to reach Movantra Pay right now. Please try again.');
+      setError('Unable to reach the payment provider right now. Please try again.');
     } finally {
       setSwitchingPlan(false);
       onSetBusy(false);
@@ -398,7 +402,7 @@ export function AuthPages({
 
       if (res.ok && data.verified && data.token && data.member) {
         setVerifiedSession({ token: data.token, member: data.member });
-        setStatusNote('Payment confirmed by Movantra Pay!');
+        setStatusNote('Payment confirmed!');
         if (advanceToReceipt) {
           setPaymentStep('receipt');
           window.scrollTo({ top: 0, behavior: 'auto' });
@@ -415,7 +419,7 @@ export function AuthPages({
       } else {
         setStatusNote(
           data.message ||
-            'Payment is still awaiting confirmation from Movantra Pay. Keep this page open — it updates automatically.',
+            'Payment is still awaiting bank transfer confirmation. Keep this page open — it updates automatically.',
         );
       }
     } catch {
@@ -542,7 +546,13 @@ export function AuthPages({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${savedToken}`,
         },
-        body: JSON.stringify({ plan }),
+        body: JSON.stringify({
+          plan,
+          customer_ref:
+            savedMember.id ||
+            regData.reference ||
+            `impactra_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        }),
       });
       const data = (await res.json()) as Partial<VirtualAccountDetails> & {
         sessionToken?: string;
@@ -553,7 +563,7 @@ export function AuthPages({
       if (!res.ok || !data.accountNumber || !data.reference || !data.pendingToken) {
         setStatusNote(
           data.message ||
-            'Your account has been created with Payment Pending! Movantra Pay is unavailable right now — open your dashboard to view details, upload a receipt, or retry payment anytime.',
+            'Your account has been created with Payment Pending! Bank transfer details are unavailable right now — open your dashboard to view details, upload a receipt, or retry payment anytime.',
         );
         return;
       }
@@ -565,7 +575,7 @@ export function AuthPages({
         firstName: data.firstName || fullName.trim().split(/\s+/)[0] || 'Member',
         accountNumber: data.accountNumber,
         accountName: data.accountName || 'IMPACTRA NETWORK',
-        bankName: data.bankName || 'Movantra Virtual Bank',
+        bankName: data.bankName || 'Virtual Bank',
         expiresAt: data.expiresAt || new Date(Date.now() + 30 * 60 * 1000).toISOString(),
         displayText: data.displayText || 'Send the exact amount to the account number shown.',
         amountNaira: data.amountNaira || (plan === 'magnate' ? 9500 : 16500),
@@ -755,7 +765,7 @@ export function AuthPages({
                 </li>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
-                  <span>Dashboard opens once Movantra confirms</span>
+                  <span>Dashboard opens once payment confirms</span>
                 </li>
               </>
             ) : isReceiptStep ? (
@@ -777,7 +787,7 @@ export function AuthPages({
               <>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
-                  <span>One-time Movantra Pay account number</span>
+                  <span>One-time bank transfer account number</span>
                 </li>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
@@ -884,7 +894,7 @@ export function AuthPages({
                         verifiedSession ? 'text-leaf' : 'text-primary'
                       }`}
                     >
-                      {verifiedSession ? 'Confirmed by Movantra Pay' : 'Pending bank confirmation'}
+                      {verifiedSession ? 'Payment confirmed' : 'Pending bank confirmation'}
                     </span>
                   </div>
                 </div>
@@ -1307,18 +1317,11 @@ export function AuthPages({
                 <span>{checkingPayment ? 'Checking payment...' : 'I have paid'}</span>
               </button>
 
-              {/* Movantra Trust Footer */}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                <p className="flex items-center gap-2">
-                  <ShieldCheckIcon />
-                  <span>Bank transfer through Movantra. Impactra never sees your card or PIN.</span>
-                </p>
-                <img
-                  src="/assets/aistudio/image_a0e28600.png"
-                  alt="Movantra"
-                  className="h-5 w-auto object-contain"
-                />
-              </div>
+              {/* Payment Trust Footer */}
+              <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                <ShieldCheckIcon />
+                <span>Secure bank transfer. Impactra never sees your card or PIN.</span>
+              </p>
 
               {/* Bottom Utility Links */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs font-bold text-primary">
@@ -1372,18 +1375,8 @@ export function AuthPages({
 
               {!movantraConfigured && (
                 <div className="mt-4 rounded-xl border-2 border-sun bg-background px-4 py-3 text-xs leading-relaxed text-primary">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <strong>Movantra setup needed:</strong> Add your{' '}
-                      <code className="font-mono font-bold">MOVANTRA_SECRET_KEY</code> in{' '}
-                      <strong>Vercel Environment Variables</strong> to generate bank transfer virtual accounts.
-                    </div>
-                    <img
-                      src="/assets/aistudio/image_a0e28600.png"
-                      alt="Movantra Pay"
-                      className="h-5 w-auto shrink-0 object-contain"
-                    />
-                  </div>
+                  <strong>Payment setup needed:</strong> Add your payment provider secret key in{' '}
+                  <strong>Vercel Environment Variables</strong> to generate bank transfer virtual accounts.
                 </div>
               )}
 

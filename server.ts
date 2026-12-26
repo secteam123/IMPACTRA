@@ -1600,27 +1600,45 @@ app.post('/api/movantra/initialize', async (req: Request, res: Response) => {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const amountKobo = spec.amountNaira * 100;
+    const customer_ref =
+      [body.customer_ref, body.customerRef, body.userId, body.uid, member.id]
+        .find((v) => typeof v === 'string' && v.trim())
+        ?.trim()
+        .slice(0, 80) || `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const vaPayload = {
+      customer_ref,
+      type: 'dynamic',
+      account_type: 'dynamic',
+      amount: amountKobo,
+      currency: 'NGN',
+      reference,
+      expires_at: expiresAt,
+      name: member.fullName,
+      email: member.email,
+      phone: member.phone,
+      account_name: member.fullName,
+      customer: { customer_ref, name: member.fullName, email: member.email, phone: member.phone },
+      metadata: {
+        customer_ref,
+        member_id: member.id,
+        full_name: member.fullName,
+        username: member.username,
+        phone: member.phone,
+        plan,
+        plan_name: spec.name,
+      },
+    };
+    const sentPayloadKeys = Object.keys(vaPayload);
+    console.log('[movantra] outgoing request', {
+      path: vaPath,
+      payloadKeys: sentPayloadKeys,
+      hasCustomerRef: Boolean(vaPayload.customer_ref),
+      customer_ref: vaPayload.customer_ref,
+    });
     const result = await movantraFetch(vaPath, {
       method: 'POST',
-      body: {
-        type: 'dynamic',
-        account_type: 'dynamic',
-        amount: spec.amountKobo,
-        currency: 'NGN',
-        reference,
-        expires_at: expiresAt,
-        email: member.email,
-        account_name: member.fullName,
-        customer: { name: member.fullName, email: member.email, phone: member.phone },
-        metadata: {
-          member_id: member.id,
-          full_name: member.fullName,
-          username: member.username,
-          phone: member.phone,
-          plan,
-          plan_name: spec.name,
-        },
-      },
+      body: vaPayload,
     });
 
     const rawData = (result.data?.data as Record<string, unknown> | undefined) || result.data || {};
@@ -1632,6 +1650,8 @@ app.post('/api/movantra/initialize', async (req: Request, res: Response) => {
         accountCreated: true,
         error: 'MOVANTRA_TRANSFER_FAILED',
         reference,
+        customer_ref,
+        sentPayloadKeys,
         pendingToken,
         sessionToken,
         member: sanitizeMember(member),
@@ -1727,26 +1747,44 @@ app.post('/api/movantra/switch-plan', async (req: Request, res: Response) => {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
+    const amountKobo = spec.amountNaira * 100;
+    const customer_ref =
+      [body.customer_ref, body.customerRef, body.userId, body.uid, member.id]
+        .find((v) => typeof v === 'string' && v.trim())
+        ?.trim()
+        .slice(0, 80) || `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const vaPayload = {
+      customer_ref,
+      type: 'dynamic',
+      account_type: 'dynamic',
+      amount: amountKobo,
+      currency: 'NGN',
+      reference,
+      expires_at: expiresAt,
+      name: member.fullName,
+      email: member.email,
+      phone: member.phone,
+      account_name: member.fullName,
+      customer: { customer_ref, name: member.fullName, email: member.email, phone: member.phone },
+      metadata: {
+        customer_ref,
+        member_id: member.id,
+        full_name: member.fullName,
+        phone: member.phone,
+        plan,
+        plan_name: spec.name,
+      },
+    };
+    const sentPayloadKeys = Object.keys(vaPayload);
+    console.log('[movantra] outgoing request', {
+      path: vaPath,
+      payloadKeys: sentPayloadKeys,
+      hasCustomerRef: Boolean(vaPayload.customer_ref),
+      customer_ref: vaPayload.customer_ref,
+    });
     const result = await movantraFetch(vaPath, {
       method: 'POST',
-      body: {
-        type: 'dynamic',
-        account_type: 'dynamic',
-        amount: spec.amountKobo,
-        currency: 'NGN',
-        reference,
-        expires_at: expiresAt,
-        email: member.email,
-        account_name: member.fullName,
-        customer: { name: member.fullName, email: member.email, phone: member.phone },
-        metadata: {
-          member_id: member.id,
-          full_name: member.fullName,
-          phone: member.phone,
-          plan,
-          plan_name: spec.name,
-        },
-      },
+      body: vaPayload,
     });
 
     const rawData = (result.data?.data as Record<string, unknown> | undefined) || result.data || {};
@@ -1755,6 +1793,8 @@ app.post('/api/movantra/switch-plan', async (req: Request, res: Response) => {
     if (!result.ok || !accountNumber) {
       res.status(result.httpOk ? 502 : result.status || 502).json({
         error: 'MOVANTRA_TRANSFER_FAILED',
+        customer_ref,
+        sentPayloadKeys,
         message: result.message || 'Could not generate a new Movantra account for the selected plan.',
       });
       return;

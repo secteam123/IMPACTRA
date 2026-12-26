@@ -54,6 +54,16 @@ export function buildMovantraUrl(pathOrTemplate, params = {}) {
   return `${base}${safePath}`;
 }
 
+export function resolveCustomerRef(...candidates) {
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      const cleaned = raw.trim().slice(0, 80);
+      if (cleaned) return cleaned;
+    }
+  }
+  return `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+}
+
 export async function movantraRequest(pathOrTemplate, { method = 'GET', body, params } = {}) {
   const secretKey = getMovantraSecretKey();
   if (!secretKey) {
@@ -62,6 +72,7 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
       status: 500,
       configured: false,
       data: null,
+      sentPayloadKeys: body && typeof body === 'object' ? Object.keys(body) : [],
       message: 'Movantra Pay is not configured yet. Add MOVANTRA_SECRET_KEY in Vercel Environment Variables.',
     };
   }
@@ -76,6 +87,7 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
     headers['X-Movantra-Public-Key'] = publicKey;
   }
 
+  const sentPayloadKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
   const init = {
     method: String(method || 'GET').toUpperCase(),
     headers,
@@ -84,6 +96,13 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
   if (body !== undefined && init.method !== 'GET' && init.method !== 'HEAD') {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
+    console.log('[movantra] outgoing request', {
+      method: init.method,
+      url,
+      payloadKeys: sentPayloadKeys,
+      hasCustomerRef: Boolean(body?.customer_ref),
+      customer_ref: body?.customer_ref || null,
+    });
   }
 
   const res = await fetch(url, init);
@@ -108,12 +127,23 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
         ? data.error.trim()
         : '';
 
+  if (!apiSucceeded) {
+    console.error('[movantra] API rejected request', {
+      status: res.status,
+      url,
+      payloadKeys: sentPayloadKeys,
+      hasCustomerRef: Boolean(body?.customer_ref),
+      message,
+    });
+  }
+
   return {
     ok: apiSucceeded,
     httpOk: res.ok,
     status: res.status,
     configured: true,
     data,
+    sentPayloadKeys,
     message,
   };
 }
