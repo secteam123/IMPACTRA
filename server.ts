@@ -6,6 +6,15 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
+import {
+  buildMovantraVirtualAccountPayload,
+  getMovantraEndpoint,
+  getMovantraMode,
+  getMovantraPublicKey,
+  getMovantraSecretKey,
+  getMovantraWebhookSecret,
+  movantraRequest,
+} from './server-lib/_movantra.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -425,98 +434,29 @@ function loadStore(): void {
 
 loadStore();
 
-function getMovantraSecretKey(): string {
-  return (process.env.MOVANTRA_SECRET_KEY || '').trim();
-}
-
-function getMovantraPublicKey(): string {
-  return (process.env.MOVANTRA_PUBLIC_KEY || '').trim();
-}
-
-function getMovantraWebhookSecret(): string {
-  return (process.env.MOVANTRA_WEBHOOK_SECRET || getMovantraSecretKey() || '').trim();
-}
-
-function getMovantraMode(): 'live' | 'test' | 'configured' | 'unconfigured' {
-  const key = getMovantraSecretKey();
-  if (!key) return 'unconfigured';
-  if (key.startsWith('mvt_sk_live_')) return 'live';
-  if (key.startsWith('mvt_sk_test_')) return 'test';
-  return 'configured';
-}
-
-function getMovantraBaseUrl(): string {
-  const fallback = 'https://api.movantrapay.com/v1';
-  const raw = (process.env.MOVANTRA_API_BASE || process.env.MOVANTRA_API_BASE_URL || fallback)
-    .trim()
-    .replace(/\/+$/, '');
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'https:' ? parsed.toString().replace(/\/+$/, '') : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function getMovantraEndpoint(envName: string, fallbackPath: string): string {
-  const raw = (process.env[envName] || fallbackPath).trim();
-  return raw.startsWith('/') ? raw : `/${raw}`;
-}
-
 async function movantraFetch(
   pathOrTemplate: string,
   options: { method?: string; body?: unknown; params?: Record<string, string> } = {},
-) {
-  const secretKey = getMovantraSecretKey();
-  if (!secretKey) {
-    return {
-      ok: false,
-      httpOk: false,
-      status: 500,
-      data: null as Record<string, unknown> | null,
-      message: 'Movantra Pay is not configured yet. Add MOVANTRA_SECRET_KEY in Settings → Secrets.',
-    };
-  }
-  let resolvedPath = pathOrTemplate;
-  if (options.params) {
-    for (const [k, v] of Object.entries(options.params)) {
-      resolvedPath = resolvedPath.replace(`{${k}}`, encodeURIComponent(v));
-    }
-  }
-  const url = `${getMovantraBaseUrl()}${resolvedPath.startsWith('/') ? resolvedPath : `/${resolvedPath}`}`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${secretKey}`,
-    Accept: 'application/json',
+): Promise<{
+  ok: boolean;
+  httpOk: boolean;
+  status: number;
+  data: Record<string, unknown> | null;
+  sentPayloadKeys: string[];
+  customerRefSent: boolean;
+  endpointPath: string;
+  message: string;
+}> {
+  return (await movantraRequest(pathOrTemplate, options)) as {
+    ok: boolean;
+    httpOk: boolean;
+    status: number;
+    data: Record<string, unknown> | null;
+    sentPayloadKeys: string[];
+    customerRefSent: boolean;
+    endpointPath: string;
+    message: string;
   };
-  const publicKey = getMovantraPublicKey();
-  if (publicKey) headers['X-Movantra-Public-Key'] = publicKey;
-  const method = String(options.method || 'GET').toUpperCase();
-  const init: RequestInit = { method, headers, signal: AbortSignal.timeout(15000) };
-  if (options.body !== undefined && method !== 'GET' && method !== 'HEAD') {
-    headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(options.body);
-  }
-  const res = await fetch(url, init);
-  const rawText = await res.text();
-  let data: Record<string, unknown> | null = null;
-  if (rawText) {
-    try {
-      data = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      data = null;
-    }
-  }
-  const statusFlag = data?.status;
-  const ok =
-    res.ok &&
-    (statusFlag === undefined || statusFlag === true || statusFlag === 'success' || statusFlag === 'ok');
-  const message =
-    typeof data?.message === 'string' && data.message.trim()
-      ? data.message.trim()
-      : typeof data?.error === 'string' && data.error.trim()
-        ? data.error.trim()
-        : '';
-  return { ok, httpOk: res.ok, status: res.status, data, message };
 }
 
 function timingSafeHexMatch(a: string, b: string): boolean {
@@ -1600,41 +1540,18 @@ app.post('/api/movantra/initialize', async (req: Request, res: Response) => {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
-    const amountKobo = spec.amountNaira * 100;
-    const customer_ref =
-      [body.customer_ref, body.customerRef, body.userId, body.uid, member.id]
-        .find((v) => typeof v === 'string' && v.trim())
-        ?.trim()
-        .slice(0, 80) || `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const vaPayload = {
-      customer_ref,
-      type: 'dynamic',
-      account_type: 'dynamic',
-      amount: amountKobo,
-      currency: 'NGN',
-      reference,
-      expires_at: expiresAt,
-      name: member.fullName,
+    const { customer_ref, payload: vaPayload } = buildMovantraVirtualAccountPayload({
+      customerRefCandidates: [body.customer_ref, body.customerRef, body.userId, body.uid],
+      memberId: member.id,
+      fullName: member.fullName,
+      username: member.username,
       email: member.email,
       phone: member.phone,
-      account_name: member.fullName,
-      customer: { customer_ref, name: member.fullName, email: member.email, phone: member.phone },
-      metadata: {
-        customer_ref,
-        member_id: member.id,
-        full_name: member.fullName,
-        username: member.username,
-        phone: member.phone,
-        plan,
-        plan_name: spec.name,
-      },
-    };
-    const sentPayloadKeys = Object.keys(vaPayload);
-    console.log('[movantra] outgoing request', {
-      path: vaPath,
-      payloadKeys: sentPayloadKeys,
-      hasCustomerRef: Boolean(vaPayload.customer_ref),
-      customer_ref: vaPayload.customer_ref,
+      amountNaira: spec.amountNaira,
+      reference,
+      expiresAt,
+      plan,
+      planName: spec.name,
     });
     const result = await movantraFetch(vaPath, {
       method: 'POST',
@@ -1651,7 +1568,9 @@ app.post('/api/movantra/initialize', async (req: Request, res: Response) => {
         error: 'MOVANTRA_TRANSFER_FAILED',
         reference,
         customer_ref,
-        sentPayloadKeys,
+        customerRefSent: result.customerRefSent,
+        endpointPath: result.endpointPath,
+        sentPayloadKeys: result.sentPayloadKeys,
         pendingToken,
         sessionToken,
         member: sanitizeMember(member),
@@ -1747,40 +1666,18 @@ app.post('/api/movantra/switch-plan', async (req: Request, res: Response) => {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
-    const amountKobo = spec.amountNaira * 100;
-    const customer_ref =
-      [body.customer_ref, body.customerRef, body.userId, body.uid, member.id]
-        .find((v) => typeof v === 'string' && v.trim())
-        ?.trim()
-        .slice(0, 80) || `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const vaPayload = {
-      customer_ref,
-      type: 'dynamic',
-      account_type: 'dynamic',
-      amount: amountKobo,
-      currency: 'NGN',
-      reference,
-      expires_at: expiresAt,
-      name: member.fullName,
+    const { customer_ref, payload: vaPayload } = buildMovantraVirtualAccountPayload({
+      customerRefCandidates: [body.customer_ref, body.customerRef, body.userId, body.uid],
+      memberId: member.id,
+      fullName: member.fullName,
+      username: member.username,
       email: member.email,
       phone: member.phone,
-      account_name: member.fullName,
-      customer: { customer_ref, name: member.fullName, email: member.email, phone: member.phone },
-      metadata: {
-        customer_ref,
-        member_id: member.id,
-        full_name: member.fullName,
-        phone: member.phone,
-        plan,
-        plan_name: spec.name,
-      },
-    };
-    const sentPayloadKeys = Object.keys(vaPayload);
-    console.log('[movantra] outgoing request', {
-      path: vaPath,
-      payloadKeys: sentPayloadKeys,
-      hasCustomerRef: Boolean(vaPayload.customer_ref),
-      customer_ref: vaPayload.customer_ref,
+      amountNaira: spec.amountNaira,
+      reference,
+      expiresAt,
+      plan,
+      planName: spec.name,
     });
     const result = await movantraFetch(vaPath, {
       method: 'POST',
@@ -1794,7 +1691,9 @@ app.post('/api/movantra/switch-plan', async (req: Request, res: Response) => {
       res.status(result.httpOk ? 502 : result.status || 502).json({
         error: 'MOVANTRA_TRANSFER_FAILED',
         customer_ref,
-        sentPayloadKeys,
+        customerRefSent: result.customerRefSent,
+        endpointPath: result.endpointPath,
+        sentPayloadKeys: result.sentPayloadKeys,
         message: result.message || 'Could not generate a new Movantra account for the selected plan.',
       });
       return;

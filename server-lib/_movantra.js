@@ -64,20 +64,101 @@ export function resolveCustomerRef(...candidates) {
   return `impactra_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 }
 
+/**
+ * Build a standardized Movantra virtual account payload guaranteeing a non-empty snake_case `customer_ref`.
+ * @param {{
+ *   customerRefCandidates?: unknown[],
+ *   memberId?: string,
+ *   fullName?: string,
+ *   username?: string,
+ *   email?: string,
+ *   phone?: string,
+ *   amountNaira: number,
+ *   reference: string,
+ *   expiresAt: string,
+ *   plan: string,
+ *   planName: string,
+ * }} options
+ */
+export function buildMovantraVirtualAccountPayload({
+  customerRefCandidates = [],
+  memberId = '',
+  fullName = 'Member',
+  username = '',
+  email = '',
+  phone = '',
+  amountNaira,
+  reference,
+  expiresAt,
+  plan,
+  planName,
+}) {
+  const customer_ref = resolveCustomerRef(...customerRefCandidates, memberId, reference);
+  const safeName = String(fullName || 'Member').trim() || 'Member';
+  const safeEmail = String(email || '').trim().toLowerCase();
+  const safePhone = String(phone || '').trim();
+  const amountKobo = Math.round(Number(amountNaira || 0) * 100);
+
+  const payload = {
+    customer_ref,
+    type: 'dynamic',
+    account_type: 'dynamic',
+    amount: amountKobo,
+    currency: 'NGN',
+    reference,
+    expires_at: expiresAt,
+    name: safeName,
+    email: safeEmail,
+    phone: safePhone,
+    account_name: safeName,
+    customer: {
+      customer_ref,
+      name: safeName,
+      email: safeEmail,
+      phone: safePhone,
+    },
+    metadata: {
+      customer_ref,
+      member_id: memberId || customer_ref,
+      full_name: safeName,
+      ...(username ? { username } : {}),
+      phone: safePhone,
+      plan,
+      plan_name: planName,
+    },
+  };
+
+  return { customer_ref, payload };
+}
+
 export async function movantraRequest(pathOrTemplate, { method = 'GET', body, params } = {}) {
   const secretKey = getMovantraSecretKey();
+  const sentPayloadKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+  const customerRefSent = Boolean(
+    body && typeof body === 'object' && typeof body.customer_ref === 'string' && body.customer_ref.trim(),
+  );
   if (!secretKey) {
     return {
       ok: false,
+      httpOk: false,
       status: 500,
       configured: false,
       data: null,
-      sentPayloadKeys: body && typeof body === 'object' ? Object.keys(body) : [],
+      sentPayloadKeys,
+      customerRefSent,
+      endpointPath: '',
       message: 'Movantra Pay is not configured yet. Add MOVANTRA_SECRET_KEY in Vercel Environment Variables.',
     };
   }
 
   const url = buildMovantraUrl(pathOrTemplate, params);
+  let endpointPath = pathOrTemplate;
+  try {
+    endpointPath = new URL(url).pathname;
+  } catch {
+    endpointPath = pathOrTemplate;
+  }
+
   const headers = {
     Authorization: `Bearer ${secretKey}`,
     Accept: 'application/json',
@@ -87,7 +168,6 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
     headers['X-Movantra-Public-Key'] = publicKey;
   }
 
-  const sentPayloadKeys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
   const init = {
     method: String(method || 'GET').toUpperCase(),
     headers,
@@ -97,11 +177,12 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
     console.log('[movantra] outgoing request', {
+      runtime: process.env.VERCEL ? 'vercel' : 'preview',
       method: init.method,
-      url,
+      endpointPath,
       payloadKeys: sentPayloadKeys,
-      hasCustomerRef: Boolean(body?.customer_ref),
-      customer_ref: body?.customer_ref || null,
+      hasCustomerRef: customerRefSent,
+      customer_ref: customerRefSent ? body.customer_ref : null,
     });
   }
 
@@ -129,10 +210,11 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
 
   if (!apiSucceeded) {
     console.error('[movantra] API rejected request', {
+      runtime: process.env.VERCEL ? 'vercel' : 'preview',
       status: res.status,
-      url,
+      endpointPath,
       payloadKeys: sentPayloadKeys,
-      hasCustomerRef: Boolean(body?.customer_ref),
+      hasCustomerRef: customerRefSent,
       message,
     });
   }
@@ -144,6 +226,8 @@ export async function movantraRequest(pathOrTemplate, { method = 'GET', body, pa
     configured: true,
     data,
     sentPayloadKeys,
+    customerRefSent,
+    endpointPath,
     message,
   };
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  buildMovantraVirtualAccountPayload,
   extractVirtualAccount,
   getMovantraEndpoint,
   getMovantraSecretKey,
@@ -315,42 +316,19 @@ export async function POST(request) {
 
   try {
     const vaPath = getMovantraEndpoint('MOVANTRA_VIRTUAL_ACCOUNT_PATH', '/virtual-accounts');
-    const amountKobo = spec.amountNaira * 100;
-    const customer_ref = resolveCustomerRef(
-      body.customer_ref,
-      body.customerRef,
-      body.userId,
-      body.uid,
-      member.id,
-    );
-    const vaPayload = {
-      customer_ref,
-      type: 'dynamic',
-      account_type: 'dynamic',
-      amount: amountKobo,
-      currency: 'NGN',
-      reference,
-      expires_at: expiresAt,
-      name: member.fullName,
+    const { customer_ref, payload: vaPayload } = buildMovantraVirtualAccountPayload({
+      customerRefCandidates: [body.customer_ref, body.customerRef, body.userId, body.uid],
+      memberId: member.id,
+      fullName: member.fullName,
+      username: member.username,
       email: member.email,
       phone: member.phone,
-      account_name: member.fullName,
-      customer: {
-        customer_ref,
-        name: member.fullName,
-        email: member.email,
-        phone: member.phone,
-      },
-      metadata: {
-        customer_ref,
-        member_id: member.id,
-        full_name: member.fullName,
-        username: member.username,
-        phone: member.phone,
-        plan,
-        plan_name: spec.name,
-      },
-    };
+      amountNaira: spec.amountNaira,
+      reference,
+      expiresAt,
+      plan,
+      planName: spec.name,
+    });
     const result = await movantraRequest(vaPath, {
       method: 'POST',
       body: vaPayload,
@@ -365,6 +343,8 @@ export async function POST(request) {
           error: 'MOVANTRA_TRANSFER_FAILED',
           reference,
           customer_ref,
+          customerRefSent: result.customerRefSent,
+          endpointPath: result.endpointPath,
           sentPayloadKeys: result.sentPayloadKeys,
           pendingToken,
           sessionToken,
