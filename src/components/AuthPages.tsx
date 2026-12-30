@@ -184,7 +184,6 @@ export function AuthPages({
   const [copiedAccount, setCopiedAccount] = useState(false);
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [switchingPlan, setSwitchingPlan] = useState(false);
-  const [awaitingApproval, setAwaitingApproval] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   // Receipt upload & WhatsApp group state
@@ -207,7 +206,6 @@ export function AuthPages({
       setVirtualAccount(null);
       setPaymentStep('pay');
       setVerifiedSession(null);
-      setAwaitingApproval(false);
       setReceiptFile(null);
       setUploadedReceipt(null);
       setWhatsappGroupUrl(null);
@@ -287,12 +285,9 @@ export function AuthPages({
           };
           if (data.verified && data.token && data.member && !cancelled) {
             setVerifiedSession({ token: data.token, member: data.member });
-            setAwaitingApproval(true);
-            setStatusNote(
-              'Loading... Please stay on this page while we finish setting up your account.',
-            );
             if (data.member.status === 'active') {
               onAuthenticated(data.token, data.member);
+              return;
             }
           }
         } catch {
@@ -312,7 +307,6 @@ export function AuthPages({
     setVirtualAccount(null);
     setPaymentStep('pay');
     setVerifiedSession(null);
-    setAwaitingApproval(false);
     setReceiptFile(null);
     setReceiptPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -415,17 +409,16 @@ export function AuthPages({
     }
   };
 
-  const handleManualVerify = async (_stayForApproval: boolean) => {
-    if (!virtualAccount) return;
+  const handleManualVerify = async (_stayOnPayPage: boolean) => {
+    if (!virtualAccount || checkingPayment) return;
     setError(null);
-    setAwaitingApproval(true);
+    setStatusNote(null);
     setCheckingPayment(true);
-    setStatusNote(
-      'Please wait while we verify your payment. Stay on this page...',
-    );
+    onSetBusy(true);
+    const startedAt = Date.now();
 
     try {
-      // First check if account is active
+      // First check if account is already active
       const activeToken = verifiedSession?.token || memberSession?.token || '';
       if (activeToken) {
         const meHeaders: HeadersInit = {};
@@ -461,21 +454,16 @@ export function AuthPages({
           onAuthenticated(data.token, data.member);
           return;
         }
-        setStatusNote(
-          'Loading... Please stay on this page while we continue checking.',
-        );
-        return;
       }
-
-      setStatusNote(
-        'Loading... Please stay on this page while we continue checking.',
-      );
     } catch {
-      setStatusNote(
-        'Loading... Please wait a moment while we continue checking.',
-      );
+      // Return cleanly back to the "I have paid" button on the same page
     } finally {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 1200) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200 - elapsed));
+      }
       setCheckingPayment(false);
+      onSetBusy(false);
     }
   };
 
@@ -1224,7 +1212,7 @@ export function AuthPages({
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  disabled={switchingPlan || awaitingApproval || Boolean(verifiedSession)}
+                  disabled={switchingPlan || checkingPayment || Boolean(verifiedSession)}
                   onClick={() => handleSwitchPendingPlan('magnate')}
                   className={`cursor-pointer rounded-2xl px-4 py-3 text-left transition-all disabled:opacity-70 ${
                     virtualAccount.plan === 'magnate'
@@ -1241,7 +1229,7 @@ export function AuthPages({
                 </button>
                 <button
                   type="button"
-                  disabled={switchingPlan || awaitingApproval || Boolean(verifiedSession)}
+                  disabled={switchingPlan || checkingPayment || Boolean(verifiedSession)}
                   onClick={() => handleSwitchPendingPlan('tycoon')}
                   className={`cursor-pointer rounded-2xl px-4 py-3 text-left transition-all disabled:opacity-70 ${
                     virtualAccount.plan === 'tycoon'
@@ -1343,8 +1331,8 @@ export function AuthPages({
                   className="inline-block size-4 shrink-0 animate-spin rounded-full border-2 border-leaf/25 border-t-leaf"
                 />
                 <span>
-                  {awaitingApproval
-                    ? 'Loading... Please wait on this page.'
+                  {checkingPayment
+                    ? 'Loading... Please wait.'
                     : 'Waiting for your payment. After transferring, tap “I have paid” and stay on this page.'}
                 </span>
               </div>
@@ -1353,10 +1341,10 @@ export function AuthPages({
               <button
                 type="button"
                 onClick={() => handleManualVerify(true)}
-                disabled={checkingPayment || awaitingApproval}
+                disabled={checkingPayment}
                 className="inline-flex h-13 w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold transition-all hover:-translate-y-0.5 hover:brightness-105 active:translate-y-0 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-75"
               >
-                {checkingPayment || awaitingApproval ? (
+                {checkingPayment ? (
                   <>
                     <span
                       aria-hidden="true"
