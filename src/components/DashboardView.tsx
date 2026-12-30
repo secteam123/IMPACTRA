@@ -209,13 +209,17 @@ export function DashboardView({
         cache: 'no-store',
         headers: authHeaders(),
       });
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json()) as { member?: MemberProfile };
       if (data.member) onMemberUpdated(data.member);
     } catch {
       // Ignore transient error
     }
-  }, [authHeaders, onMemberUpdated]);
+  }, [authHeaders, onLogout, onMemberUpdated]);
 
   const refreshWhatsappAccess = useCallback(async () => {
     try {

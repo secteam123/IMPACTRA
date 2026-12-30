@@ -184,6 +184,7 @@ export function AuthPages({
   const [copiedAccount, setCopiedAccount] = useState(false);
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [switchingPlan, setSwitchingPlan] = useState(false);
+  const [awaitingApproval, setAwaitingApproval] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   // Receipt upload & WhatsApp group state
@@ -206,6 +207,7 @@ export function AuthPages({
       setVirtualAccount(null);
       setPaymentStep('pay');
       setVerifiedSession(null);
+      setAwaitingApproval(false);
       setReceiptFile(null);
       setUploadedReceipt(null);
       setWhatsappGroupUrl(null);
@@ -241,44 +243,76 @@ export function AuthPages({
     return () => window.clearInterval(id);
   }, [virtualAccount]);
 
-  // Automatic background polling for Movantra transfer confirmation (moves to receipt upload, never skips it)
+  // Automatic background polling: check payment status silently + poll /api/me for ADMIN approval (never skip approval)
   useEffect(() => {
-    if (!virtualAccount || verifiedSession) return;
+    if (!virtualAccount) return;
     let cancelled = false;
 
     const checkOnce = async () => {
-      try {
-        const res = await fetch(API.movantraVerify(virtualAccount.reference), {
-          credentials: 'include',
-          cache: 'no-store',
-        });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as {
-          verified?: boolean;
-          token?: string;
-          member?: MemberProfile;
-        };
-        if (data.verified && data.token && data.member && !cancelled) {
-          setVerifiedSession({ token: data.token, member: data.member });
-          setStatusNote('Payment confirmed! Please upload your receipt to unlock the WhatsApp group.');
-          setPaymentStep((current) => (current === 'pay' ? 'receipt' : current));
+      // 1. Check if admin has approved this account (status === 'active')
+      const activeToken = verifiedSession?.token || memberSession?.token || '';
+      if (activeToken) {
+        try {
+          const meHeaders: HeadersInit = {};
+          if (activeToken !== 'cookie') meHeaders.Authorization = `Bearer ${activeToken}`;
+          const meRes = await fetch(API.me, {
+            credentials: 'include',
+            cache: 'no-store',
+            headers: meHeaders,
+          });
+          if (meRes.ok && !cancelled) {
+            const meData = (await meRes.json()) as { member?: MemberProfile };
+            if (meData.member?.status === 'active') {
+              onAuthenticated(activeToken, meData.member);
+              return;
+            }
+          }
+        } catch {
+          // Silent retry
         }
-      } catch {
-        // Silent retry
+      }
+
+      // 2. Silently check payment transfer confirmation (records payment without unlocking dashboard or leaving screen)
+      if (!verifiedSession && !cancelled) {
+        try {
+          const res = await fetch(API.movantraVerify(virtualAccount.reference), {
+            credentials: 'include',
+            cache: 'no-store',
+          });
+          if (!res.ok || cancelled) return;
+          const data = (await res.json()) as {
+            verified?: boolean;
+            token?: string;
+            member?: MemberProfile;
+          };
+          if (data.verified && data.token && data.member && !cancelled) {
+            setVerifiedSession({ token: data.token, member: data.member });
+            setAwaitingApproval(true);
+            setStatusNote(
+              'Loading... Please stay on this page while we finish setting up your account.',
+            );
+            if (data.member.status === 'active') {
+              onAuthenticated(data.token, data.member);
+            }
+          }
+        } catch {
+          // Silent retry
+        }
       }
     };
 
-    const timer = window.setInterval(checkOnce, 5000);
+    const timer = window.setInterval(checkOnce, 4000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [virtualAccount, verifiedSession]);
+  }, [virtualAccount, verifiedSession, memberSession, onAuthenticated]);
 
   const resetPaymentFlow = () => {
     setVirtualAccount(null);
     setPaymentStep('pay');
     setVerifiedSession(null);
+    setAwaitingApproval(false);
     setReceiptFile(null);
     setReceiptPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
@@ -381,14 +415,35 @@ export function AuthPages({
     }
   };
 
-  const handleManualVerify = async (advanceToReceipt: boolean) => {
+  const handleManualVerify = async (_stayForApproval: boolean) => {
     if (!virtualAccount) return;
     setError(null);
-    setStatusNote(null);
+    setAwaitingApproval(true);
     setCheckingPayment(true);
-    onSetBusy(true);
+    setStatusNote(
+      'Please wait while we verify your payment. Stay on this page...',
+    );
 
     try {
+      // First check if account is active
+      const activeToken = verifiedSession?.token || memberSession?.token || '';
+      if (activeToken) {
+        const meHeaders: HeadersInit = {};
+        if (activeToken !== 'cookie') meHeaders.Authorization = `Bearer ${activeToken}`;
+        const meRes = await fetch(API.me, {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: meHeaders,
+        });
+        if (meRes.ok) {
+          const meData = (await meRes.json()) as { member?: MemberProfile };
+          if (meData.member?.status === 'active') {
+            onAuthenticated(activeToken, meData.member);
+            return;
+          }
+        }
+      }
+
       const res = await fetch(API.movantraVerify(virtualAccount.reference), {
         credentials: 'include',
         cache: 'no-store',
@@ -402,37 +457,25 @@ export function AuthPages({
 
       if (res.ok && data.verified && data.token && data.member) {
         setVerifiedSession({ token: data.token, member: data.member });
-        setStatusNote('Payment confirmed!');
-        if (advanceToReceipt) {
-          setPaymentStep('receipt');
-          window.scrollTo({ top: 0, behavior: 'auto' });
+        if (data.member.status === 'active') {
+          onAuthenticated(data.token, data.member);
+          return;
         }
+        setStatusNote(
+          'Loading... Please stay on this page while we continue checking.',
+        );
         return;
       }
 
-      if (advanceToReceipt) {
-        setStatusNote(
-          'Transfer confirmation is still pending — upload your payment receipt now to join the WhatsApp group while we keep checking.',
-        );
-        setPaymentStep('receipt');
-        window.scrollTo({ top: 0, behavior: 'auto' });
-      } else {
-        setStatusNote(
-          data.message ||
-            'Payment is still awaiting bank transfer confirmation. Keep this page open — it updates automatically.',
-        );
-      }
+      setStatusNote(
+        'Loading... Please stay on this page while we continue checking.',
+      );
     } catch {
-      if (advanceToReceipt) {
-        setStatusNote('Upload your receipt now and we will keep checking your payment status.');
-        setPaymentStep('receipt');
-        window.scrollTo({ top: 0, behavior: 'auto' });
-      } else {
-        setError('Unable to check payment right now. Please try again.');
-      }
+      setStatusNote(
+        'Loading... Please wait a moment while we continue checking.',
+      );
     } finally {
       setCheckingPayment(false);
-      onSetBusy(false);
     }
   };
 
@@ -791,11 +834,11 @@ export function AuthPages({
                 </li>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
-                  <span>Upload your receipt after transfer</span>
+                  <span>Tap &ldquo;I have paid&rdquo; and wait on this page</span>
                 </li>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
-                  <span>Join our WhatsApp group right after</span>
+                  <span>Your dashboard will load automatically</span>
                 </li>
               </>
             ) : isSignup ? (
@@ -810,7 +853,7 @@ export function AuthPages({
                 </li>
                 <li className="flex items-center gap-2.5">
                   <CheckCircleIcon />
-                  <span>Upload receipt and join WhatsApp after payment</span>
+                  <span>Your dashboard opens automatically once ready</span>
                 </li>
               </>
             ) : (
@@ -1181,7 +1224,7 @@ export function AuthPages({
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  disabled={switchingPlan || Boolean(verifiedSession)}
+                  disabled={switchingPlan || awaitingApproval || Boolean(verifiedSession)}
                   onClick={() => handleSwitchPendingPlan('magnate')}
                   className={`cursor-pointer rounded-2xl px-4 py-3 text-left transition-all disabled:opacity-70 ${
                     virtualAccount.plan === 'magnate'
@@ -1198,7 +1241,7 @@ export function AuthPages({
                 </button>
                 <button
                   type="button"
-                  disabled={switchingPlan || Boolean(verifiedSession)}
+                  disabled={switchingPlan || awaitingApproval || Boolean(verifiedSession)}
                   onClick={() => handleSwitchPendingPlan('tycoon')}
                   className={`cursor-pointer rounded-2xl px-4 py-3 text-left transition-all disabled:opacity-70 ${
                     virtualAccount.plan === 'tycoon'
@@ -1300,7 +1343,9 @@ export function AuthPages({
                   className="inline-block size-4 shrink-0 animate-spin rounded-full border-2 border-leaf/25 border-t-leaf"
                 />
                 <span>
-                  Waiting for your payment. After transferring, tap &ldquo;I have paid&rdquo; to upload your receipt and join our WhatsApp group.
+                  {awaitingApproval
+                    ? 'Loading... Please wait on this page.'
+                    : 'Waiting for your payment. After transferring, tap “I have paid” and stay on this page.'}
                 </span>
               </div>
 
@@ -1308,13 +1353,25 @@ export function AuthPages({
               <button
                 type="button"
                 onClick={() => handleManualVerify(true)}
-                disabled={checkingPayment}
-                className="inline-flex h-13 w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold transition-all hover:-translate-y-0.5 hover:brightness-105 active:translate-y-0 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
+                disabled={checkingPayment || awaitingApproval}
+                className="inline-flex h-13 w-full cursor-pointer items-center justify-center gap-2 rounded-xl px-6 text-sm font-bold gold-sheen text-gold-foreground shadow-gold transition-all hover:-translate-y-0.5 hover:brightness-105 active:translate-y-0 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-75"
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="m5 12.5 4.2 4.2L19 7" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                <span>{checkingPayment ? 'Checking payment...' : 'I have paid'}</span>
+                {checkingPayment || awaitingApproval ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="inline-block size-4 shrink-0 animate-spin rounded-full border-2 border-white/40 border-t-white"
+                    />
+                    <span>Loading...</span>
+                  </>
+                ) : (
+                  <>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="m5 12.5 4.2 4.2L19 7" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    <span>I have paid</span>
+                  </>
+                )}
               </button>
 
               {/* Payment Trust Footer */}
@@ -1323,7 +1380,7 @@ export function AuthPages({
                 <span>Secure bank transfer. Impactra never sees your card or PIN.</span>
               </p>
 
-              {/* Bottom Utility Links */}
+              {/* Bottom Utility Links (no dashboard bypass before admin approval) */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs font-bold text-primary">
                 <button
                   type="button"
@@ -1332,18 +1389,6 @@ export function AuthPages({
                 >
                   Back to home
                 </button>
-                {(verifiedSession || memberSession) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const active = verifiedSession || memberSession!;
-                      onAuthenticated(active.token, active.member);
-                    }}
-                    className="cursor-pointer text-leaf hover:underline"
-                  >
-                    Open dashboard →
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1383,23 +1428,19 @@ export function AuthPages({
               {statusNote && memberSession && (
                 <div
                   role="status"
-                  className="mt-4 space-y-3 rounded-xl border-2 border-leaf bg-[#effaf1] px-4 py-3 text-xs leading-relaxed text-primary"
+                  className="mt-4 space-y-3 rounded-xl border-2 border-sun bg-[#fff3cf] px-4 py-3 text-xs leading-relaxed text-primary"
                 >
                   <p className="font-bold text-primary">{statusNote}</p>
+                  <p className="text-muted-foreground">
+                    Please check back shortly while we finish setting up your account.
+                  </p>
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onAuthenticated(memberSession.token, memberSession.member)}
-                      className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl bg-leaf px-4 text-xs font-extrabold text-white shadow-sm hover:brightness-105"
-                    >
-                      Open my dashboard →
-                    </button>
                     <button
                       type="button"
                       onClick={() => onSwitchMode('login')}
                       className="inline-flex h-10 cursor-pointer items-center justify-center rounded-xl border border-primary bg-white px-4 text-xs font-bold text-primary hover:bg-[#fff3cf]"
                     >
-                      Log in later
+                      Go to Log in
                     </button>
                   </div>
                 </div>

@@ -180,6 +180,7 @@ export function AdminPage({
   const [deleteMemberModal, setDeleteMemberModal] = useState<AdminMemberItem | null>(null);
   const [deletingMember, setDeletingMember] = useState(false);
   const [deleteMemberError, setDeleteMemberError] = useState<string | null>(null);
+  const [approvingMemberId, setApprovingMemberId] = useState<string | null>(null);
 
   // Withdrawals
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
@@ -821,6 +822,38 @@ export function AdminPage({
       setDeleteMemberError('Network error deleting user. Please try again.');
     } finally {
       setDeletingMember(false);
+      onSetBusy(false);
+    }
+  };
+
+  const handleApproveMember = async (m: AdminMemberItem) => {
+    if (!adminToken || approvingMemberId) return;
+    setMemberFeedback(null);
+    setApprovingMemberId(m.id);
+    onSetBusy(true);
+    try {
+      const res = await fetch(API.adminMemberItem(m.id), {
+        method: 'PATCH',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildAdminHeaders(adminToken, true),
+        body: JSON.stringify({ status: 'active' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      if (!res.ok || data.ok === false) {
+        setMemberFeedback({ kind: 'err', text: data.message || 'Could not approve this member.' });
+        return;
+      }
+      setMembers((prev) => prev.map((item) => (item.id === m.id ? { ...item, status: 'active' } : item)));
+      setMemberFeedback({
+        kind: 'ok',
+        text: `Approved ${m.fullName} (@${m.username}). Their dashboard is now unlocked.`,
+      });
+      loadAdminData(adminToken);
+    } catch {
+      setMemberFeedback({ kind: 'err', text: 'Network error approving member.' });
+    } finally {
+      setApprovingMemberId(null);
       onSetBusy(false);
     }
   };
@@ -1561,6 +1594,16 @@ export function AdminPage({
                           </div>
 
                           <div className="flex flex-wrap gap-2">
+                            {hasPerm(currentAdmin, 'users_manage') && m.status !== 'active' && (
+                              <button
+                                type="button"
+                                disabled={approvingMemberId === m.id}
+                                onClick={() => handleApproveMember(m)}
+                                className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl bg-[#16a34a] px-3.5 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105 disabled:opacity-60"
+                              >
+                                {approvingMemberId === m.id ? 'Approving...' : 'Approve'}
+                              </button>
+                            )}
                             {hasPerm(currentAdmin, ['users_manage', 'receipts', 'withdrawals']) && (
                               <button type="button" onClick={() => handleOpenCreditModal(m)} className="inline-flex h-9 cursor-pointer items-center justify-center rounded-xl bg-leaf px-3.5 text-xs font-extrabold text-white shadow-[0_2px_0_0_#0b6a28] hover:brightness-105">
                                 Credit / Adjust

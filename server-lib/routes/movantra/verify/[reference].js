@@ -101,6 +101,22 @@ export async function GET(request) {
     if (!member) {
       const email = tx.email || '';
       const meta = tx.metadata || {};
+      const memberId =
+        typeof meta.member_id === 'string' && meta.member_id.trim()
+          ? meta.member_id.trim()
+          : `mem_${crypto.randomBytes(8).toString('hex')}`;
+
+      if (store.deletedMemberIds && store.deletedMemberIds[memberId]) {
+        return jsonResponse(
+          {
+            verified: false,
+            error: 'ACCOUNT_DELETED',
+            message: 'This account has been permanently deleted by an admin.',
+          },
+          { status: 403 },
+        );
+      }
+
       const fullName =
         typeof meta.full_name === 'string' && meta.full_name.trim()
           ? meta.full_name.trim()
@@ -110,10 +126,6 @@ export async function GET(request) {
           ? meta.username.trim().toLowerCase()
           : email.split('@')[0] || 'member';
       const phone = typeof meta.phone === 'string' ? meta.phone.trim() : '';
-      const memberId =
-        typeof meta.member_id === 'string' && meta.member_id.trim()
-          ? meta.member_id.trim()
-          : `mem_${crypto.randomBytes(8).toString('hex')}`;
 
       member = {
         id: memberId,

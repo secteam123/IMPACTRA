@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AdminPage } from './components/AdminPage';
 import { AuthPages } from './components/AuthPages';
+import { AwaitingApprovalView } from './components/AwaitingApprovalView';
 import { DashboardView } from './components/DashboardView';
 import { LandingPage } from './components/LandingPage';
 import { API, ROUTES } from './config/routes';
@@ -120,11 +121,19 @@ export default function App() {
         if (res.ok && data.verified && data.member) {
           setToken(data.token || 'cookie');
           setMember(data.member);
-          navigate('dashboard', true);
-          setVerifyBanner({
-            kind: 'ok',
-            text: `Payment confirmed. Welcome to Impactra ${data.member.planName}. Admin will review and credit your balance shortly.`,
-          });
+          if (data.member.status === 'active') {
+            navigate('dashboard', true);
+            setVerifyBanner({
+              kind: 'ok',
+              text: `Payment confirmed. Welcome to Impactra ${data.member.planName}.`,
+            });
+          } else {
+            navigate('login', true);
+            setVerifyBanner({
+              kind: 'ok',
+              text: 'Loading your account, please wait...',
+            });
+          }
         } else {
           setVerifyBanner({
             kind: 'err',
@@ -158,13 +167,20 @@ export default function App() {
     navigate('home');
   };
 
-  const handleAuthenticated = (newToken: string, profile: MemberProfile) => {
-    setAdminToken(null);
-    setAdminCookieAuthed(false);
-    setToken(newToken || 'cookie');
-    setMember(profile);
-    navigate('dashboard');
-  };
+  const handleAuthenticated = useCallback(
+    (newToken: string, profile: MemberProfile) => {
+      setAdminToken(null);
+      setAdminCookieAuthed(false);
+      setToken(newToken || 'cookie');
+      setMember(profile);
+      if (profile.status === 'active') {
+        navigate('dashboard');
+      } else {
+        navigate('login', true);
+      }
+    },
+    [navigate],
+  );
 
   const handleAdminAuthenticated = useCallback(
     (newAdminToken: string) => {
@@ -232,11 +248,22 @@ export default function App() {
           onRedirectLogin={handleRedirectLogin}
           onSetBusy={setBusy}
         />
-      ) : view === 'dashboard' && member && token ? (
+      ) : view === 'dashboard' && member && token && member.status === 'active' ? (
         <DashboardView
           member={member}
           token={token}
           onMemberUpdated={setMember}
+          onBackHome={handleBackHome}
+          onLogout={handleLogout}
+        />
+      ) : (view === 'dashboard' || view === 'login') && member && token && member.status !== 'active' ? (
+        <AwaitingApprovalView
+          member={member}
+          token={token}
+          onApproved={(approvedMember) => {
+            setMember(approvedMember);
+            navigate('dashboard', true);
+          }}
           onBackHome={handleBackHome}
           onLogout={handleLogout}
         />
@@ -268,7 +295,7 @@ export default function App() {
         <LandingPage
           onOpenJoin={handleOpenJoin}
           onOpenLogin={handleOpenLogin}
-          isAuthenticated={Boolean(member && token)}
+          isAuthenticated={Boolean(member && token && member.status === 'active')}
           onOpenDashboard={() => navigate('dashboard')}
         />
       )}

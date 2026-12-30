@@ -3687,6 +3687,16 @@ app.patch('/api/admin/members/:id', (req: Request, res: Response) => {
     member.email = emailRaw;
     memberIdByEmail.set(emailRaw, id);
   }
+  if (body.status !== undefined) {
+    const nextStatus = body.status === 'active' ? 'active' : 'pending';
+    member.status = nextStatus;
+    if (nextStatus === 'active' && !member.activatedAt) {
+      member.activatedAt = new Date().toISOString();
+    }
+    if (nextStatus === 'pending') {
+      member.activatedAt = null;
+    }
+  }
   if (body.isActive !== undefined) {
     const nextActive = Boolean(body.isActive);
     if (member.isActive !== false && !nextActive) member.tokenVersion = Number(member.tokenVersion || 1) + 1;
