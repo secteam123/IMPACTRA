@@ -40,9 +40,11 @@ export default function App() {
   const [adminCookieAuthed, setAdminCookieAuthed] = useState(false);
   const [movantraConfigured, setMovantraConfigured] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [showPendingLoading, setShowPendingLoading] = useState(false);
   const [verifyBanner, setVerifyBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const navigate = useCallback((next: AppView, replace = false) => {
+    setShowPendingLoading(false);
     setView(next);
     const targetPath = viewToPath(next);
     if (window.location.pathname !== targetPath || (next !== 'admin' && window.location.hash === ROUTES.sections.adminHash)) {
@@ -57,6 +59,7 @@ export default function App() {
 
   useEffect(() => {
     const syncRoute = () => {
+      setShowPendingLoading(false);
       setView(resolveViewFromLocation());
     };
     window.addEventListener('hashchange', syncRoute);
@@ -174,9 +177,15 @@ export default function App() {
       setToken(newToken || 'cookie');
       setMember(profile);
       if (profile.status === 'active') {
+        setShowPendingLoading(false);
         navigate('dashboard');
       } else {
-        navigate('login', true);
+        setView('login');
+        if (window.location.pathname !== ROUTES.login) {
+          window.history.replaceState({}, document.title, ROUTES.login);
+        }
+        setShowPendingLoading(true);
+        window.scrollTo({ top: 0, behavior: 'auto' });
       }
     },
     [navigate],
@@ -206,6 +215,7 @@ export default function App() {
     }).catch(() => {});
     setToken(null);
     setMember(null);
+    setShowPendingLoading(false);
     setAdminToken(null);
     setAdminCookieAuthed(false);
     setVerifyBanner(null);
@@ -256,18 +266,19 @@ export default function App() {
           onBackHome={handleBackHome}
           onLogout={handleLogout}
         />
-      ) : (view === 'dashboard' || view === 'login') && member && token && member.status !== 'active' ? (
+      ) : showPendingLoading && member && token && member.status !== 'active' ? (
         <AwaitingApprovalView
           member={member}
           token={token}
           onApproved={(approvedMember) => {
+            setShowPendingLoading(false);
             setMember(approvedMember);
             navigate('dashboard', true);
           }}
           onBackHome={handleBackHome}
           onLogout={handleLogout}
         />
-      ) : view === 'dashboard' && !member ? (
+      ) : view === 'dashboard' ? (
         <AuthPages
           mode="login"
           initialPlan={selectedPlan}

@@ -203,6 +203,10 @@ export function AuthPages({
     setError(null);
     setStatusNote(null);
     if (mode === 'login') {
+      setEmail('');
+      setPassword('');
+      setShowPassword(false);
+      setMemberSession(null);
       setVirtualAccount(null);
       setPaymentStep('pay');
       setVerifiedSession(null);
